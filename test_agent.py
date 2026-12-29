@@ -4,8 +4,17 @@ import asyncio
 import json
 import sys
 import unittest
+from collections import defaultdict
+from contextlib import asynccontextmanager
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
+
+
+class FakeAgent:
+    default = SimpleNamespace()
+
+    def __init__(self, instructions):
+        self.instructions = instructions
 
 
 def fake_livekit():
@@ -16,6 +25,7 @@ def fake_livekit():
     modules["livekit"].rtc = SimpleNamespace()
     for name in ("Agent", "AgentSession", "JobContext", "WorkerOptions", "cli"):
         setattr(modules["livekit.agents"], name, object)
+    modules["livekit.agents"].Agent = FakeAgent
     modules["livekit.agents.voice"].room_io = SimpleNamespace()
     for name in ("anthropic", "elevenlabs", "runway"):
         setattr(modules["livekit.plugins"], name, SimpleNamespace())
@@ -30,6 +40,8 @@ def packet(kind, **fields):
     return json.dumps({"t": kind, **fields}).encode()
 
 
+SHORT = " Use just one fact. Use 8 words or fewer."
+OUTCOME = " Use just one fact. Use 12 words or fewer."
 FALL = dict(run=2, at="<area>", lost=1, hearts=3, n=2, here=2)
 KNOCKOFF = dict(run=2, at="<area>", lost=0, hearts=3, n=3, here=1, by="puffball")
 KNOCKOFF_LINE = (
@@ -55,12 +67,11 @@ class Descriptions(unittest.TestCase):
                          "The player fell at <area> and lost 1 heart (3 hearts left, "
                          "fall number 2 this run, 2 falls at this spot).")
         self.assertEqual(self.line("hit", **HIT),
-                         "The player was hit by puffball (2 hearts left). Use 8 words or fewer.")
+                         "The player was hit by puffball (2 hearts left).")
         self.assertEqual(self.line("stomp", **STOMP),
-                         "The player stomped on grumpy cube and beat it. Use 8 words or fewer.")
+                         "The player stomped on grumpy cube and beat it.")
         self.assertEqual(self.line("tail", **TAIL),
-                         "The player hit angry dumpling with their tail but it survived. "
-                         "Use 8 words or fewer.")
+                         "The player hit angry dumpling with their tail but it survived.")
         self.assertEqual(self.line("out_of_hearts", **LOSS),
                          "The player ran out of hearts and lost the run after a hit by puffball "
                          "(41 seconds, 12 coins, 3 enemies beaten). Gloat.")
@@ -94,10 +105,9 @@ class Descriptions(unittest.TestCase):
         self.assertEqual(self.line("hit", by="angry dumpling", hearts=1),
                          "The player was hit by angry dumpling (1 heart left).")
         self.assertEqual(self.line("stomp", on="tiny troublemaker", beaten=False),
-                         "The player stomped on tiny troublemaker but it survived. "
-                         "Use 8 words or fewer.")
+                         "The player stomped on tiny troublemaker but it survived.")
         self.assertEqual(self.line("tail", on="puffball", beaten=True),
-                         "The player hit puffball with their tail and beat it. Use 8 words or fewer.")
+                         "The player hit puffball with their tail and beat it.")
         self.assertEqual(self.line("out_of_hearts", cause="fall", at="  Sandy\n Hill ",
                                    secs=0, coins=1, beaten=1),
                          "The player ran out of hearts and lost the run after a fall at Sandy Hill "
@@ -162,6 +172,58 @@ class FakeClock:
         return self.now
 
 
+class ModelRouting(unittest.IsolatedAsyncioTestCase):
+    async def test_caps_share_context_and_count_split_words(self):
+        calls = []
+
+        async def chunks():
+            yield "Outsmar"
+            yield SimpleNamespace(delta=SimpleNamespace(content="ted by a dumpling."))
+
+        def model(*, max_tokens, **kwargs):
+            @asynccontextmanager
+            async def chat(*, chat_ctx, tools):
+                calls.append((max_tokens, chat_ctx, tools))
+                yield chunks()
+            return SimpleNamespace(chat=chat)
+
+        async def default_node(narrator, chat_ctx, tools, settings):
+            async with session.llm.chat(chat_ctx=chat_ctx, tools=tools) as stream:
+                async for chunk in stream:
+                    yield chunk
+
+        plugins = SimpleNamespace(STT=SimpleNamespace, TTS=SimpleNamespace)
+        with patch.object(agent, "anthropic", SimpleNamespace(LLM=model)), \
+                patch.object(agent, "elevenlabs", plugins), \
+                patch.object(agent, "AgentSession", SimpleNamespace), \
+                patch.object(agent, "os", SimpleNamespace(environ=defaultdict(object))):
+            session = agent.new_agent_session()
+            narrator = agent.Narrator("", agent._model(agent.EVENT_MAX_TOKENS))
+
+        context, tools = object(), []
+        with patch.object(FakeAgent.default, "llm_node", default_node, create=True), \
+                patch.object(agent, "logger") as logger:
+            for target in ("event", "speech", "event"):
+                narrator.current = {"to": target}
+                result = [c async for c in narrator.llm_node(context, tools, None)]
+                self.assertEqual(len(result), 2)
+                self.assertEqual(narrator.current["words"], 4)
+            self.assertFalse(logger.mock_calls)
+        self.assertEqual(calls, [(30, context, tools), (60, context, tools), (30, context, tools)])
+
+    async def test_tts_duration_includes_internal_silence(self):
+        async def frames(narrator, text, settings):
+            for n in (8000, 16000, 8000):
+                yield SimpleNamespace(samples_per_channel=n, sample_rate=16000)
+
+        narrator = agent.Narrator("", None)
+        narrator.current = {}
+        with patch.object(FakeAgent.default, "tts_node", frames, create=True):
+            result = [frame async for frame in narrator.tts_node(None, None)]
+        self.assertEqual(len(result), 3)
+        self.assertEqual(narrator.current["audio_s"], 2.0)
+
+
 class FakeHandle:
     def __init__(self, prompt, allow_interruptions):
         self.prompt = prompt
@@ -221,7 +283,7 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
     def voice(self, at):
         self.clock.now = at
         self.state("speaking")
-        self.narrator.current.update(llm=at, tts=at)
+        self.narrator.current["audio_s"] = 0.1
         self.turns.on_loud_frame()
         self.assertFalse(self.session.mic_enabled)
         self.assertIn("voice", self.narrator.current)
@@ -242,6 +304,34 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
     def last(self):
         return self.session.handles[-1]
 
+    def test_every_event_message_ends_with_one_limit(self):
+        for kind, fields in (
+            ("fall", FALL), ("hit", HIT), ("hit", {"hearts": 1}), ("stomp", STOMP),
+            ("tail", TAIL), ("death", {}), ("checkpoint", {}), ("stall", {"secs": 1}),
+            ("finish", {}), ("star", STAR), ("out_of_hearts", LOSS),
+        ):
+            with self.subTest(kind=kind):
+                session = FakeSession()
+                turns = agent.Turns(session, SimpleNamespace(current=None), self.clock)
+                turns.ready = True
+                turns.receive(packet("run", run=2))
+                turns.receive(packet(kind, **fields))
+                turns.step()
+                prompt = session.handles[0].prompt
+                self.assertTrue(prompt.startswith("[event] Run 2 has started. "))
+                self.assertEqual(prompt.count("words or fewer"), 1)
+                expected = OUTCOME if kind in ("star", "out_of_hearts") else SHORT
+                self.assertTrue(prompt.endswith(expected))
+
+    def test_short_event_guidance_and_examples(self):
+        prompt = agent.INSTRUCTIONS + agent.HAIKU_LENGTH_RULE
+        for old in ("15 words", "tie them together", "place, cause and numbers", "ellipses"):
+            self.assertNotIn(old, prompt)
+        self.assertIn("Never reuse", prompt)
+        examples = [line for line in prompt.splitlines() if line.startswith('- "')]
+        self.assertIn(len(examples), (2, 3))
+        self.assertTrue(all(len(line[2:].split()) <= 8 for line in examples))
+
     def test_private_keys_stripped_before_description(self):
         for bad in ("2", None, [], {}):
             data = packet("death", _merged=bad, _at=bad, _run=bad, _line=bad)
@@ -250,7 +340,7 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.send("death", at="Bridge")
         self.step(0)
         self.assertEqual(self.last.prompt, "[event] The player died 5 times in a row; "
-                         "the latest: fell off Bridge.")
+                         "the latest: fell off Bridge." + SHORT)
 
     def test_unexpected_error_drops_one_packet_without_logging_contents(self):
         self.send("checkpoint")
@@ -264,6 +354,158 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.assertIn("checkpoint", self.last.prompt)
         self.assertIn("fell", self.last.prompt)
 
+    def test_batch_logs_one_reply_with_individual_ages_and_no_text(self):
+        with self.assertLogs("heckle", "INFO") as logs:
+            self.session.user_state = "speaking"
+            self.send("checkpoint", name="private place")
+            self.step(0.5)
+            self.send("fall", at="private place")
+            self.session.user_state = "listening"
+            self.step(1)
+            self.narrator.current["words"] = 7
+            self.voice(2)
+            self.clock.now = 3.25
+            self.turns.on_loud_frame()
+            self.end(4)
+            self.turns.close()
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            "reply type=checkpoint,fall start_age_ms=1000,500 audible_age_ms=2000,1500 "
+            "words=7 speaking_ms=1250"
+        ])
+
+    def test_speech_ages_include_deferral_without_logging_transcript(self):
+        with self.assertLogs("heckle", "INFO") as logs:
+            self.send("star")
+            self.step(0)
+            self.step(0.5)
+            self.say("private player question")
+            self.voice(1)
+            self.end(3)
+            self.voice(4)
+            self.clock.now = 6
+            self.turns.on_loud_frame()
+            self.end(7)
+        self.assertEqual(len(logs.records), 2)
+        self.assertNotIn("private", str(logs.output))
+        self.assertEqual(logs.records[1].getMessage(),
+                         "reply type=speech start_age_ms=2500 audible_age_ms=3500 "
+                         "words=0 speaking_ms=2000")
+
+    def test_one_drop_per_skipped_event_with_age_and_reason(self):
+        with self.assertLogs("heckle", "INFO") as logs:
+            self.send("run", run=2)
+            self.send("tail", run=1)
+            self.send("stall", secs=2)
+            self.session.user_state = "speaking"
+            self.step(0.25)
+            self.send("hit", **HIT)
+            self.send("fall", **FALL)
+            self.step(0.75)
+            self.send("fall", **FALL)
+            self.session.user_state = "listening"
+            self.send("tail")
+            self.step(4)
+            self.send("checkpoint")
+            self.clock.now = 5
+            self.send("star")
+            self.send("fall", run=2)
+            self.send("run", run=3)
+            self.clock.now = 6
+            self.turns.close()
+            self.turns.close()
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            "drop type=tail age_ms=0 reason=old_run",
+            "drop type=hit age_ms=0 reason=player_speaking",
+            "drop type=stall age_ms=250 reason=activity",
+            "drop type=fall age_ms=500 reason=replaced",
+            "drop type=tail age_ms=0 reason=waiting",
+            "drop type=fall age_ms=3250 reason=stale",
+            "drop type=checkpoint age_ms=1000 reason=outcome",
+            "drop type=fall age_ms=0 reason=new_run",
+            "drop type=star age_ms=1000 reason=closed",
+        ])
+
+    def test_cancelled_batch_logs_once_per_event_and_once_per_handle(self):
+        with self.assertLogs("heckle", "INFO") as logs:
+            self.send("checkpoint")
+            self.send("fall")
+            self.step(1)
+            self.narrator.current["words"] = 5
+            self.step(6)
+            self.step(7)
+            self.turns.close()
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            "drop type=checkpoint age_ms=6000 reason=audio_deadline",
+            "drop type=fall age_ms=6000 reason=audio_deadline",
+            "reply type=checkpoint,fall start_age_ms=1000,1000 audible_age_ms=na "
+            "words=5 speaking_ms=na",
+        ])
+
+    def test_discarded_death_count_logs_each_original_age(self):
+        with self.assertLogs("heckle", "INFO") as logs:
+            for at in (0, 0.5, 0.75):
+                self.clock.now = at
+                self.send("death", _earlier_deaths=["untrusted"])
+            self.clock.now = 1
+            self.send("out_of_hearts")
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            "drop type=death age_ms=1000 reason=outcome",
+            "drop type=death age_ms=500 reason=outcome",
+            "drop type=death age_ms=250 reason=outcome",
+        ])
+
+    def test_delayed_interrupt_logs_age_at_request_and_only_one_drop(self):
+        with self.assertLogs("heckle", "INFO") as logs:
+            self.send("fall")
+            self.step(0)
+            self.last.interrupt = lambda: setattr(self.last, "interrupted", True)
+            self.step(1)
+            self.say("Wait a minute")
+            self.step(2)
+            self.last.finished = True
+            self.step(2.5)
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            "drop type=fall age_ms=1000 reason=player_speech",
+            "reply type=fall start_age_ms=0 audible_age_ms=na words=0 speaking_ms=na",
+        ])
+
+    def test_no_onset_and_budget_are_reported(self):
+        with self.assertLogs("heckle", "INFO") as logs:
+            self.send("checkpoint")
+            self.step(0)
+            self.last.finished = True
+            self.step(1)
+            self.step(6)
+            self.clock.now = agent.EVENT_BUDGET_S
+            self.send("star")
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            "reply type=checkpoint start_age_ms=0 audible_age_ms=na words=0 speaking_ms=na",
+            "drop type=checkpoint age_ms=6000 reason=no_audio",
+            "drop type=star age_ms=0 reason=budget",
+        ])
+
+    def test_chatter_and_input_drop_reasons_never_echo_payloads(self):
+        with self.assertLogs("heckle", "INFO") as logs:
+            self.send("private type")
+            self.turns.receive(b"private packet")
+            self.send("hit", **HIT)
+            self.send("stomp")
+            self.step(1)
+            self.send("fall", at="private place")
+            self.step(1)
+            self.voice(2)
+            self.end(3)
+            self.send("tail")
+        self.assertNotIn("private", str(logs.output))
+        drops = [r.getMessage() for r in logs.records if r.getMessage().startswith("drop ")]
+        self.assertEqual(drops, [
+            "drop type=unknown age_ms=0 reason=malformed",
+            "drop type=unknown age_ms=0 reason=malformed",
+            "drop type=stomp age_ms=0 reason=busy",
+            "drop type=hit age_ms=1000 reason=moment",
+            "drop type=tail age_ms=0 reason=chatter_gap",
+        ])
+
     def test_hit_then_knockoff_one_second_later_only_fall_is_heard(self):
         self.send("hit", run=2, by="puffball", hearts=3)
         hit = self.last
@@ -274,7 +516,7 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.voice(3)
         self.end(6)
         self.step(16)
-        self.assertEqual(self.heard, ["[event] " + KNOCKOFF_LINE])
+        self.assertEqual(self.heard, ["[event] " + KNOCKOFF_LINE + SHORT])
         self.assertEqual(len(self.session.handles), 2)
 
     def test_each_moment_cancels_pending_chatter(self):
@@ -290,7 +532,7 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(pending.interrupted)
                 turns.step()
                 self.assertEqual(session.handles[1].prompt,
-                                 "[event] " + agent.describe({"t": kind, **fields}))
+                                 "[event] " + agent.describe({"t": kind, **fields}) + SHORT)
 
     def test_moment_does_not_cut_off_audible_chatter(self):
         self.send("tail", **TAIL)
@@ -351,8 +593,8 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.end(10)
         self.step(21)
         self.assertEqual(self.heard, [
-            "[event] " + agent.describe({"t": "hit", **HIT}),
-            "[event] " + agent.describe({"t": "star", **STAR}),
+            "[event] " + agent.describe({"t": "hit", **HIT}) + SHORT,
+            "[event] " + agent.describe({"t": "star", **STAR}) + OUTCOME,
         ])
         self.assertEqual(len(self.session.handles), 2)
 
@@ -365,18 +607,18 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.send("star")
         self.send("finish")
         self.step(0.1)
-        self.assertEqual(self.last.prompt, "[event] " + agent.describe({"t": "star"}))
+        self.assertEqual(self.last.prompt, "[event] " + agent.describe({"t": "star"}) + OUTCOME)
         self.voice(2)
         self.end(5)
         self.step(6)
-        self.assertEqual(self.last.prompt, "[event] The player finished the course.")
+        self.assertEqual(self.last.prompt, "[event] The player finished the course." + SHORT)
 
     def test_outcome_interrupts_preparation_even_after_local_tts_begins(self):
         self.send("fall")
         self.step(0)
         pending = self.last
         self.state("speaking")
-        self.narrator.current.update(llm=0.2, tts=0.4)
+        self.narrator.current["audio_s"] = 0.1
         self.step(0.5)
         self.send("out_of_hearts")
         self.assertTrue(pending.interrupted)
@@ -513,7 +755,7 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.session.handles), 1)
         self.send("fall", run=3, hearts=4)
         self.step(6)
-        self.assertEqual(self.last.prompt, "[event] Run 3 has started. The player fell (4 hearts left).")
+        self.assertEqual(self.last.prompt, "[event] Run 3 has started. The player fell (4 hearts left)." + SHORT)
         self.voice(7)
         self.end(8)
         self.send("checkpoint")
@@ -538,7 +780,7 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         for bad in (1, True, None, "3", [], 2.5, -1, 1_000_000):
             self.send("run", run=bad)
         self.step(0)
-        self.assertEqual(self.last.prompt, "[event] Run 2 has started. The player reached the next checkpoint.")
+        self.assertEqual(self.last.prompt, "[event] Run 2 has started. The player reached the next checkpoint." + SHORT)
         self.voice(1)
         self.end(3)
         self.step(13)
@@ -564,7 +806,7 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.session.user_state = "listening"
         self.step(5)
         self.assertEqual(self.last.prompt, "[event] The player fell at Ledge (fall number 3 this run). "
-                         "The player was hit by grumpy cube (1 heart left).")
+                         "The player was hit by grumpy cube (1 heart left)." + SHORT)
         self.step(7.99)
         self.assertFalse(self.last.interrupted)
         self.step(8)
@@ -578,7 +820,7 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.step(3)
         self.state("listening")
         self.step(3.01)
-        self.assertEqual(self.last.prompt, "[event] The player reached the next checkpoint.")
+        self.assertEqual(self.last.prompt, "[event] The player reached the next checkpoint." + SHORT)
 
     def test_deadline_does_not_interrupt_audible_line(self):
         self.send("fall")
@@ -586,6 +828,53 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.voice(5.99)
         self.step(8)
         self.assertFalse(self.last.interrupted)
+
+    def test_moment_waits_exactly_point_four_after_speech(self):
+        self.send("death")
+        self.step(0)
+        self.voice(1)
+        self.send("checkpoint")
+        self.end(2)
+        self.step(2.399)
+        self.assertEqual(len(self.session.handles), 1)
+        self.step(2.4)
+        self.assertEqual(len(self.session.handles), 2)
+        self.assertIn("checkpoint", self.last.prompt)
+
+    def test_pause_cannot_release_unfinished_handle_or_speaking_agent(self):
+        self.send("death")
+        self.step(0)
+        self.voice(1)
+        self.send("star")
+        self.state("listening")
+        self.step(1.8)
+        self.assertEqual(len(self.session.handles), 1)
+        self.state("speaking")
+        self.last.finished = True
+        self.step(2.4)
+        self.assertEqual(len(self.session.handles), 1)
+        self.turns.on_loud_frame()
+        self.end(3)
+        self.assertIn("got the star", self.last.prompt)
+
+    def test_avatar_pause_after_local_finish_still_inside_synthesized_audio(self):
+        self.send("death")
+        self.step(0)
+        self.voice(1)
+        self.narrator.current["audio_s"] = 3.0
+        self.last.finished = True
+        self.state("listening")
+        self.send("checkpoint")
+        self.step(2.5)  # 1.5 seconds of silence, with another syllable still to come
+        self.assertEqual(len(self.session.handles), 1)
+        self.assertFalse(self.session.mic_enabled)
+        self.clock.now = 3.95
+        self.turns.on_loud_frame()
+        self.step(4.34)
+        self.assertEqual(len(self.session.handles), 1)
+        self.step(4.36)
+        self.assertEqual(len(self.session.handles), 2)
+        self.assertIn("checkpoint", self.last.prompt)
 
     def test_outcome_waits_for_trailing_avatar_audio(self):
         self.send("fall")
@@ -643,7 +932,7 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.send("stall", secs=15)
         self.step(15.01)
         self.assertEqual(self.last.prompt, "[event] The player reached the next checkpoint. "
-                         "The player finished the course.")
+                         "The player finished the course." + SHORT)
 
     def test_chatter_only_when_idle_with_empty_inbox_and_ten_second_gap(self):
         self.session.user_state = "speaking"
