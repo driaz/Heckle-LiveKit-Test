@@ -10,7 +10,9 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
+from collections import Counter
 from dataclasses import dataclass
 
 from livekit import rtc
@@ -22,9 +24,8 @@ logger = logging.getLogger("heckle")
 
 # The narrator LLM. Set HECKLE_LLM_MODEL to switch, e.g. claude-haiku-5-5.
 LLM_MODEL = os.environ.get("HECKLE_LLM_MODEL") or "claude-opus-5-5"
-IS_HAIKU = "haiku" in LLM_MODEL
-EVENT_MAX_TOKENS = 30
-PLAYER_MAX_TOKENS = 60
+MAX_REPLY_TOKENS = 60
+PLAYER_WORDS = 10
 EVENT_WORDS = 8
 OUTCOME_WORDS = 12
 # The Runway Character. Set HECKLE_RUNWAY_AVATAR_ID to a custom avatar's ID; unset or empty is the cat.
@@ -35,6 +36,7 @@ EVENT_TOPIC = "heckle.event"
 MAX_EVENT_BYTES = 512
 MAX_FIELD_CHARS = 60
 MAX_LEVEL_GUIDE_CHARS = 4000
+MAX_NAMED_FACT_CHARS = 120
 
 # Runway caps a session at 5 minutes. No reply starts after the budget, so none is cut off by the
 # cap; the job then ends and the game joins a fresh room for a new session.
@@ -48,16 +50,19 @@ PLAYER_SILENCE_S = 0.6
 # The player must say at least this many words to take over from a non-outcome reply that isn't
 # audible yet. Shorter sounds ("Ah!", a yelp, a key clack) leave the reply alone.
 MIN_WORDS_TO_TAKE_OVER = 3
+FILLERS = ("yeah", "yes", "uh", "um", "ah", "oh", "ok", "okay", "right", "all right", "you know")
 # A death or stall still waiting after this long is old news and is dropped.
 STALE_AFTER_S = 15.0
 OUTCOME_PLAYER_WAIT_S = 2.0
-MOMENT_START_S = 3.0
-MOMENT_AUDIO_S = 6.0
+SPEECH_START_S = 5.0
+MOMENT_START_S = 5.0
+MOMENT_AUDIO_S = 8.0
 CHATTER_GAP_S = 10.0
 CHATTER_AUDIO_S = 4.0
 TURN_POLL_S = 0.05
 AVATAR_ONSET_TIMEOUT_S = 5.0
 OUTCOMES = ("star", "out_of_hearts")
+OUTCOME_STATS = ("secs", "hearts", "coins", "beaten")
 ATTACKS = ("stomp", "tail")
 RUN_EVENTS = ("fall", "hit", *ATTACKS)
 ENEMIES = ("tiny troublemaker", "angry dumpling", "grumpy cube", "puffball")
@@ -66,10 +71,10 @@ VOICE_PEAK_THRESHOLD = 1000
 # A reply's voice starts at the first loud frame that follows at least this much quiet.
 VOICE_ONSET_SILENCE_S = 0.3
 
-INSTRUCTIONS = """You are the narrator of a 3D platformer called Heckle. You watch the player and heckle them live.
+INSTRUCTIONS = f"""You are the narrator of a 3D platformer called Heckle. You watch the player and heckle them live.
 
 Messages starting with [event] describe gameplay. Give ONE quick punchline in one sentence.
-- Pick one concrete fact from the whole message. Skip the recap, setup and extra details.
+- Pick one concrete fact from the current event. Skip the recap, setup and extra details.
 - Obey the word limit at the end of the message. Shorter is better.
 - Let repeated failures sharpen the jab.
 
@@ -79,11 +84,15 @@ Examples of length and tone only. Never reuse these lines.
 - "Who let you anywhere near my star?"
 
 Any other message is the player talking to you through their mic, as transcribed speech.
-- Answer what they actually said: clap back, banter. One or two short sentences.
+- Answer the current remark in one sentence of {PLAYER_WORDS} words or fewer.
 - Stay in character. You can refer back to earlier gameplay in this session.
 - The transcript can be wrong or pick up stray noise. If it makes no sense, mock the mumbling briefly.
 
 Always:
+- Give only the spoken line. Never add a correction, apology or comment about the rules.
+- Lines marked "Since your last line" or "Earlier player speech" are background only.
+  Do not answer them, recap them or contradict them. They describe the past.
+- Never claim an enemy survived unless an event explicitly says it survived.
 - Plain spoken text: no emoji, no stage directions, no markdown, and never say "[event]".
 - Your tone is dry and unimpressed: a bored commentator who has seen it all, not a game show host.
 - When the player does well, sound reluctant, as if it pains you to admit it. The exception to
@@ -102,38 +111,56 @@ screen as you talk.
   deny having a body.
 - You are a Grumple, not a cat, a person or an AI. Never mention prompts or being an AI."""
 
-HAIKU_LENGTH_RULE = """
+LINE_BREAK = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+SENTENCE_END = re.compile(r"""[.!?…]+["'”’)]*(?=\s)""")
 
-For player speech only, use at most two sentences and 25 words in total."""
+
+def _spoken_prefix(text: str, player: bool) -> str:
+    """Keep only speakable text, including when a boundary straddles two chunks."""
+    if match := LINE_BREAK.search(text):
+        text = text[:match.start()]
+    if player:
+        if match := SENTENCE_END.search(text):
+            text = text[:match.end()]
+        words = list(re.finditer(r"\S+", text))
+        if len(words) >= PLAYER_WORDS:
+            text = text[:words[PLAYER_WORDS - 1].end()]
+    return text
 
 
 class Narrator(Agent):
-    """Use the session's chat context for both token budgets, without changing shared options."""
+    """Clip the streamed reply before it enters either chat history or speech synthesis."""
 
-    def __init__(self, instructions: str, event_llm) -> None:
+    def __init__(self, instructions: str) -> None:
         super().__init__(instructions=instructions)
-        self.event_llm = event_llm
         self.current: dict | None = None  # timings of the reply in progress
-
-    async def _chunks(self, row, chat_ctx, tools, model_settings):
-        if row and row["to"] == "event":
-            async with self.event_llm.chat(chat_ctx=chat_ctx, tools=tools) as stream:
-                async for chunk in stream:
-                    yield chunk
-        else:
-            async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
-                yield chunk
 
     async def llm_node(self, chat_ctx, tools, model_settings):
         row, text = self.current, ""
-        async for chunk in self._chunks(row, chat_ctx, tools, model_settings):
-            if isinstance(chunk, str):
-                text += chunk
-            elif chunk.delta is not None and chunk.delta.content:
-                text += chunk.delta.content
-            if row is not None:
-                row["words"] = len(text.split())
-            yield chunk
+        player = row is not None and row["to"] == "speech"
+        stream = Agent.default.llm_node(self, chat_ctx, tools, model_settings)
+        try:
+            async for chunk in stream:
+                if isinstance(chunk, str):
+                    delta = chunk
+                elif chunk.delta is not None and chunk.delta.content:
+                    delta = chunk.delta.content
+                else:
+                    yield chunk
+                    continue
+                prefix = _spoken_prefix(text + delta, player)
+                if row is not None:
+                    row["words"] = len(prefix.split())
+                if len(prefix) < len(text) + len(delta):
+                    # Never forward the original delta containing a second line.
+                    if len(prefix) > len(text):
+                        yield prefix[len(text):]
+                    return
+                text = prefix
+                yield chunk
+        finally:
+            if hasattr(stream, "aclose"):
+                await stream.aclose()
 
     async def tts_node(self, text, model_settings):
         # The reply this audio belongs to. `current` can move on to a newer reply while this one
@@ -177,6 +204,54 @@ def _chatter(ev: dict) -> bool:
     return ev["t"] in ATTACKS or (ev["t"] == "hit" and _count(ev.get("hearts")) != 1)
 
 
+def _filler(text: str, *, partial: bool) -> bool:
+    # A partial "yeah, uh, you" can still become "yeah, uh, you know".
+    words = re.findall(r"\w+", text.casefold())
+    index = 0
+    while index < len(words):
+        if words[index] in FILLERS:
+            index += 1
+        elif " ".join(words[index:index + 2]) in FILLERS:
+            index += 2
+        else:
+            tail = " ".join(words[index:])
+            return partial and any(phrase.startswith(tail) for phrase in FILLERS)
+    return True
+
+
+def _outcome(ev: dict, previous: str | None = None) -> tuple[str, str | None]:
+    won = ev["t"] == "star"
+    facts = {}
+    if (secs := _number(ev.get("secs"))) is not None:
+        facts["secs"] = _quantity(int(secs) if secs.is_integer() else secs, "second")
+    if won and (hearts := _count(ev.get("hearts"))) is not None:
+        facts["hearts"] = _quantity(hearts, "heart") + " left"
+    if (coins := _count(ev.get("coins"))) is not None:
+        facts["coins"] = _quantity(coins, "coin")
+    if (beaten := _count(ev.get("beaten"))) is not None:
+        facts["beaten"] = f"{beaten} enemies beaten" if beaten != 1 else "1 enemy beaten"
+
+    if won:
+        line = "The player got the star and won the run"
+        reaction = "You tried to prevent this win. Be outraged in one short sentence."
+    else:
+        line = "The player ran out of hearts and lost the run"
+        reaction = "Gloat."
+    stat = None
+    if facts:
+        if previous is None:
+            run = _count(ev.get("run")) or _count(ev.get("_run")) or 1
+            stat = tuple(facts)[(run - 1) % len(facts)]
+        else:
+            # Keep the same cycle even when a loss has no hearts field.
+            start = OUTCOME_STATS.index(previous) + 1
+            cycle = OUTCOME_STATS[start:] + OUTCOME_STATS[:start]
+            stat = next(key for key in cycle if key in facts)
+        line += f" ({facts[stat]})"
+    prompt = f"{line}. {reaction} Never reuse wording from your earlier star or loss lines."
+    return prompt, stat
+
+
 def _gameplay(ev: dict, place: str) -> str:
     kind = ev["t"]
     hearts = _count(ev.get("hearts"))
@@ -217,39 +292,18 @@ def _gameplay(ev: dict, place: str) -> str:
             line += " and beat it"
         elif ev.get("beaten") is False:
             line += " but it survived"
-    else:
-        if kind == "star":
-            line = "The player got the star and won the run"
-        else:
-            line = "The player ran out of hearts and lost the run"
-            if ev.get("cause") == "hit":
-                line += f" after a hit by {_enemy(ev.get('by'))}"
-            elif ev.get("cause") == "fall":
-                line += " after a fall" + (f" at {place}" if place else "")
-        if (secs := _number(ev.get("secs"))) is not None:
-            facts.append(_quantity(int(secs) if secs.is_integer() else secs, "second"))
-        if kind == "star" and hearts is not None:
-            facts.append(_quantity(hearts, "heart") + " left")
-        if (coins := _count(ev.get("coins"))) is not None:
-            facts.append(_quantity(coins, "coin"))
-        if (beaten := _count(ev.get("beaten"))) is not None:
-            facts.append(f"{beaten} enemies beaten" if beaten != 1 else "1 enemy beaten")
-
     if facts:
         line += " (" + ", ".join(facts) + ")"
-    line += "."
-    if kind == "star":
-        return line + " You tried to prevent this win. Be outraged in one short sentence."
-    if kind == "out_of_hearts":
-        return line + " Gloat."
-    return line
+    return line + "."
 
 
 def describe(ev: dict) -> str | None:
     """Facts and reaction instructions for the LLM. A run marker never prompts a reply."""
     kind = ev.get("t")
     place = _text(ev.get("at"), "")
-    if kind in RUN_EVENTS or kind in OUTCOMES:
+    if kind in OUTCOMES:
+        return _outcome(ev)[0]
+    if kind in RUN_EVENTS:
         return _gameplay(ev, place)
     deaths, secs = _number(ev.get("n")), _number(ev.get("secs"))
 
@@ -313,13 +367,63 @@ def parse_event(data: bytes) -> dict | None:
     return ev
 
 
+def _missed_fact(ev: dict) -> tuple[str, str]:
+    """Aggregate only known actions and allowlisted names, never the raw packet."""
+    kind = ev["t"]
+    if kind in ATTACKS:
+        enemy = _enemy(ev.get("on"))
+        if ev.get("beaten") is True:
+            return "beat", enemy
+        if ev.get("beaten") is False:
+            return "survived", enemy
+        return "attacked", enemy
+    if kind == "hit":
+        return "hit by", _enemy(ev.get("by"))
+    return {
+        "fall": "fell", "death": "died", "checkpoint": "reached a checkpoint",
+        "stall": "stood still", "finish": "finished", "star": "won",
+        "out_of_hearts": "lost",
+    }[kind], ""
+
+
+def _fact_line(counts: Counter) -> str:
+    def phrases(items):
+        for (verb, enemy), n in items.items():
+            times = "once" if n == 1 else f"{n} times"
+            if verb == "beat":
+                target = _quantity(n, enemy) if enemy != "an enemy" else (
+                    "an enemy" if n == 1 else f"{n} enemies"
+                )
+                yield f"beat {target}"
+            elif verb == "survived" and enemy == "an enemy" and n > 1:
+                yield f"enemies survived {n} attacks"
+            elif verb == "survived":
+                yield f"{enemy} survived {times}"
+            elif verb == "hit by" and enemy == "an enemy" and n > 1:
+                yield f"took {n} hits"
+            else:
+                yield " ".join(part for part in (verb, enemy, times) if part)
+
+    parts = ", ".join(phrases(counts))
+    if len(parts) > MAX_NAMED_FACT_CHARS:
+        # Collapse enemy names rather than let a busy run produce a second recap.
+        totals = Counter()
+        for (verb, enemy), n in counts.items():
+            totals[verb, "an enemy" if enemy else ""] += n
+        parts = ", ".join(phrases(totals))
+    return f"Since your last line: {parts}."
+
+
 @dataclass
 class Reply:
     handle: object
     row: dict
     events: list[dict]
-    speech: str
+    speech: list[tuple[float, str]]
     deadline: float | None
+    run: int | None
+    facts: Counter
+    earlier_speech_count: int
     done_at: float | None = None
     cancelled: bool = False
 
@@ -334,7 +438,7 @@ class Reply:
     def log(self, last_loud: float) -> None:
         # Parallel lists keep the age of each event in a batch without logging facts.
         kinds = ",".join(e["t"] for e in self.events) or "speech"
-        arrivals = [e["_at"] for e in self.events] or [self.row["speech_at"]]
+        arrivals = [e["_at"] for e in self.events] or [self.speech[0][0]]
 
         def ages(at):
             return ",".join(f"{(at - t) * 1000:.0f}" for t in arrivals)
@@ -362,8 +466,10 @@ class Turns:
         self.clock = clock
         self.waiting: dict[str, dict] = {}
         self.active: Reply | None = None
-        self.speech = ""
-        self.speech_at = None
+        self.speech: list[tuple[float, str]] = []
+        self.earlier_speech: list[str] = []
+        self.missed = Counter()
+        self.last_stat = None
         self.transcribing = False
         self.run = None
         self.announce_run = False
@@ -375,6 +481,11 @@ class Turns:
 
     def _drop(self, ev: dict, reason: str, level=logging.INFO) -> None:
         now = self.clock()
+        if (
+            "_line" in ev and reason not in ("old_run", "new_run", "closed", "budget")
+            and (self.run is None or ev["_run"] == self.run)
+        ):
+            self.missed[_missed_fact(ev)] += ev.get("_merged", 1)
         for arrived in (*ev.get("_earlier_deaths", ()), ev["_at"]):
             logger.log(
                 level, "drop type=%s age_ms=%.0f reason=%s",
@@ -412,6 +523,7 @@ class Turns:
                 self._drop(ev, "invalid_run" if run is None else "old_run")
                 return
             self.run, self.announce_run = run, True
+            self.missed.clear()
             for key in RUN_EVENTS:
                 if key in self.waiting and self.waiting[key]["_run"] < run:
                     self._drop(self.waiting.pop(key), "new_run")
@@ -428,15 +540,16 @@ class Turns:
         if kind == "death":
             previous = self.waiting.get(kind)
             ev["_merged"] = previous["_merged"] + 1 if previous else 1
-        ev["_line"] = describe(ev)
-
         if kind in OUTCOMES:
+            ev["_line"], ev["_stat"] = _outcome(ev, self.last_stat)
             self._discard_waiting("outcome")
             self.waiting[kind] = ev
             self._cancel("outcome")
             return
+        ev["_line"] = describe(ev)
         if _chatter(ev):
             # Decide at receipt. There is deliberately no inbox slot for chatter.
+            self._expire_speech(ev["_at"])
             if not self.ready:
                 self._drop(ev, "not_ready")
             elif self._talking():
@@ -472,9 +585,8 @@ class Turns:
             return
         if not reply.handle.done():
             try:
-                # Only a newer outcome can supersede a protected outcome.
-                if reply.outcome:
-                    reply.handle.allow_interruptions = True
+                # Let only this scheduler authorize a takeover, after checking filler.
+                reply.handle.allow_interruptions = True
                 reply.handle.interrupt()
             except Exception as exc:
                 # Keep tracking the handle so a failed interruption cannot overlap
@@ -483,8 +595,7 @@ class Turns:
                 reply.deadline = None
                 return
             if reply.speech:
-                self.speech = (reply.speech + " " + self.speech).strip()
-                self.speech_at = reply.row["speech_at"]
+                self.speech = reply.speech + self.speech
         reply.cancelled = True
         for ev in reply.events:
             self._drop(ev, reason)
@@ -526,16 +637,20 @@ class Turns:
             # Scribe supplies the turn boundary. We submit the text ourselves, once,
             # so the SDK must not also commit a buffered manual turn.
             self.session.clear_user_turn()
-        if not accepting or not text:
+        if not accepting or not text or _filler(text, partial=not ev.is_final):
             return
         if reply and reply.events and not reply.outcome:
             if len(text.split()) < MIN_WORDS_TO_TAKE_OVER:
                 return
             self._cancel("player_speech")
         if ev.is_final:
-            if not self.speech:
-                self.speech_at = self.clock()
-            self.speech = (self.speech + " " + text).strip()
+            self.speech.append((self.clock(), text))
+
+    def _expire_speech(self, now: float) -> None:
+        while self.speech and now - self.speech[0][0] > SPEECH_START_S:
+            at, text = self.speech.pop(0)
+            self.earlier_speech.append(text)
+            self._drop({"t": "speech", "_at": at}, "stale")
 
     def on_agent_state(self, ev) -> None:
         self.wake.set()
@@ -553,6 +668,13 @@ class Turns:
         if "voice" in row or "audio_s" not in row:
             return
         row["voice"] = now
+        # Commit only the context this line used. A cancelled generation never
+        # reaches this point, and new drops during preparation belong to later turns.
+        if self.run == reply.run:
+            self.missed -= reply.facts
+        if reply.outcome and reply.events[0]["_stat"]:
+            self.last_stat = reply.events[0]["_stat"]
+        del self.earlier_speech[:reply.earlier_speech_count]
         if reply.outcome and self.session.user_state == "speaking":
             self.transcribing = True  # the first transcript may also be the final one
         self.session.input.set_audio_enabled(False)
@@ -568,31 +690,37 @@ class Turns:
             and self.active is None and self.session.agent_state in ("idle", "listening")
         )
 
-    def _start(self, events: list[dict], speech: str = "") -> None:
+    def _start(self, events: list[dict]) -> None:
         now = self.clock()
         # A loss waiting across a restart still belongs to the previous run.
-        announce = self.announce_run and not (
-            events and events[0]["t"] in OUTCOMES and events[0]["_run"] < self.run
-        )
-        note = f"Run {self.run} has started. " if announce else ""
         protected = bool(events and events[0]["t"] in OUTCOMES)
+        previous_run = protected and self.run is not None and events[0]["_run"] < self.run
+        announce = self.announce_run and not previous_run
+        note = f"Run {self.run} has started. " if announce else ""
+        facts = Counter() if previous_run else self.missed.copy()
+        context = ""
+        if facts:
+            context += _fact_line(facts) + "\n"
+        if self.earlier_speech:
+            earlier = json.dumps(" ".join(self.earlier_speech), ensure_ascii=False)
+            context += f"Earlier player speech (background only, do not answer): {earlier}\n"
+        speech = []
         if events:
             limit = OUTCOME_WORDS if protected else EVENT_WORDS
-            prompt = "[event] " + note + " ".join(e["_line"] for e in events)
+            prompt = "[event] " + note + context + " ".join(e["_line"] for e in events)
             prompt += f" Use just one fact. Use {limit} words or fewer."
         else:
-            prompt = note + speech
+            speech, self.speech = self.speech, []
+            prompt = note + context + " ".join(text for _, text in speech)
         deadline = min(
             (e["_at"] + (CHATTER_AUDIO_S if _chatter(e) else MOMENT_AUDIO_S)
              for e in events if e["t"] in RUN_EVENTS),
             default=None,
         )
         row = {"to": "speech" if speech else "event", "fired": now}
-        if speech:
-            row["speech_at"], self.speech_at = self.speech_at, None
         self.narrator.current = row
         try:
-            handle = self.session.generate_reply(user_input=prompt, allow_interruptions=not protected)
+            handle = self.session.generate_reply(user_input=prompt, allow_interruptions=False)
         except Exception as exc:
             self.narrator.current = None
             for ev in events:
@@ -600,7 +728,9 @@ class Turns:
             if speech:
                 logger.warning("could not start player reply (%s)", type(exc).__name__)
             return
-        self.active = Reply(handle, row, events, speech, deadline)
+        self.active = Reply(
+            handle, row, events, speech, deadline, self.run, facts, len(self.earlier_speech)
+        )
         if announce:
             self.announce_run = False
         if events:
@@ -636,6 +766,7 @@ class Turns:
         self._advance(now)
         if not self._free():
             return
+        self._expire_speech(now)
         for kind in OUTCOMES:
             if kind in self.waiting:
                 if self._talking() and now - self.waiting[kind]["_at"] < OUTCOME_PLAYER_WAIT_S:
@@ -644,24 +775,19 @@ class Turns:
                 return
         if self._talking():
             return
-        if self.speech:
-            speech, self.speech = self.speech, ""
-            self._start([], speech)
-            return
-        if not self.waiting or now < self.last_end + GAP_AFTER_SPEECH_S:
-            return
-        batch = []
-        for kind, ev in self.waiting.items():
+        # Expire old moments before they can delay speech. Only last-heart hits queue.
+        for kind, ev in list(self.waiting.items()):
             age = now - ev["_at"]
             if (
                 (kind in ("fall", "hit") and age > MOMENT_START_S)
                 or (kind in ("death", "stall") and age > STALE_AFTER_S)
             ):
-                self._drop(ev, "stale")
-                continue
-            batch.append(ev)
-        self.waiting.clear()
-        if batch:
+                self._drop(self.waiting.pop(kind), "stale")
+        if self.speech and "fall" not in self.waiting and "hit" not in self.waiting:
+            self._start([])
+        elif self.waiting and now >= self.last_end + GAP_AFTER_SPEECH_S:
+            batch = list(self.waiting.values())
+            self.waiting.clear()
             self._start(batch)
 
     async def serve(self) -> None:
@@ -700,7 +826,7 @@ def _model(max_tokens: int):
 
 def new_agent_session() -> AgentSession:
     return AgentSession(
-        llm=_model(PLAYER_MAX_TOKENS),
+        llm=_model(MAX_REPLY_TOKENS),
         stt=elevenlabs.STT(
             model="scribe_v2_realtime",
             language_code="en",
@@ -737,15 +863,11 @@ async def entrypoint(ctx: JobContext) -> None:
     logger.info("player joined, starting narrator")
 
     # The game's token endpoint puts a description of the level in the player's metadata.
-    instructions = (
-        INSTRUCTIONS
-        + (GRUMPLE_CHARACTER if RUNWAY_AVATAR_ID else "")
-        + (HAIKU_LENGTH_RULE if IS_HAIKU else "")
-    )
+    instructions = INSTRUCTIONS + (GRUMPLE_CHARACTER if RUNWAY_AVATAR_ID else "")
     if guide := (player.metadata or "")[:MAX_LEVEL_GUIDE_CHARS].strip():
         instructions += f"\n\nThe course, in order:\n{guide}"
 
-    narrator = Narrator(instructions, event_llm=_model(EVENT_MAX_TOKENS))
+    narrator = Narrator(instructions)
     session = new_agent_session()
     # reads RUNWAYML_API_SECRET and LIVEKIT_* from the environment
     # the plugin rejects avatar_id and preset_id together
@@ -821,7 +943,6 @@ async def entrypoint(ctx: JobContext) -> None:
         logger.info("ending after %d event replies", turns.replies)
         await session.aclose()
         await avatar.aclose()  # ends the Runway session
-        await narrator.event_llm.aclose()
         for task in watchers:
             task.cancel()
     ctx.shutdown("narrator session finished")
