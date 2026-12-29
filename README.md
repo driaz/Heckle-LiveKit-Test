@@ -19,47 +19,80 @@ Events are short JSON messages on the data topic `heckle.event`, sent by the pla
 
 | Event | Example |
 | --- | --- |
+| Run | `{"t":"run","run":2}` |
+| Fall | `{"t":"fall","run":2,"at":"<area>","lost":1,"hearts":3,"n":2,"here":2}` |
+| Fall after a hit | `{"t":"fall","run":2,"at":"<area>","lost":0,"hearts":3,"n":3,"here":1,"by":"puffball"}` |
+| Hit | `{"t":"hit","run":2,"by":"puffball","hearts":2}` |
+| Stomp | `{"t":"stomp","run":2,"on":"grumpy cube","beaten":true}` |
+| Tail attack | `{"t":"tail","run":2,"on":"angry dumpling","beaten":false}` |
+| Out of hearts | `{"t":"out_of_hearts","run":2,"cause":"hit","by":"puffball","secs":41,"coins":12,"beaten":3}` |
+| Out of hearts after a fall | `{"t":"out_of_hearts","run":2,"cause":"fall","at":"<area>","secs":41,"coins":12,"beaten":3}` |
+| Star | `{"t":"star","run":2,"secs":62,"hearts":2,"coins":18,"beaten":4}` |
 | Death | `{"t":"death","cause":"fall","at":"The Wobbly Bridge","n":4,"here":3,"gap":2.1}` |
 | Stall | `{"t":"stall","at":"Start Island","secs":23}` |
 | Checkpoint | `{"t":"checkpoint","name":"Crystal Gauntlet","n":3,"secs":95}` |
 | Finish | `{"t":"finish","n":12,"secs":301,"stars":"7/10"}` |
 
-`cause` is `fall` or a hazard's name, `n` is deaths so far, `here` is deaths in that area, and
-`gap` is the seconds since the previous death when it was under 5. Every field except `t` is
-optional. Messages over 512 bytes or of an unknown kind are ignored.
+The worker ignores invalid JSON, unknown event types and messages over 512 bytes. It strips
+underscore-prefixed fields before reading the event. Only `t` is required, except that a stall
+needs positive `secs`. Invalid optional facts are omitted or given a generic description. Text
+is collapsed to one line and limited to 60 characters. Numbers must be nonnegative and below
+one million. New counts and run numbers must be integers.
+
+- `run` identifies a run within this session. On restart or replay, send a silent `run` marker.
+  The worker drops waiting and still-inaudible falls, hits, stomps and tail attacks from
+  earlier runs and ignores late ones. Chat history continues. The first prompt for the new run
+  announces its number. A loss from the previous run can still play after the restart.
+- A fall costs `lost` hearts. If an enemy knocked the player off, `by` names the enemy and
+  `lost` is zero because the hit already cost a heart. Zero without `by` means protection
+  saved the player. `hearts` is the remaining total, `n` counts falls this run and `here`
+  counts falls at this spot this run.
+- The player's two attacks are `stomp` and `tail`. Both use `on` for the target and boolean
+  `beaten` for whether the player defeated it. Enemy names in `by` and `on` are tiny
+  troublemaker, angry dumpling, grumpy cube and puffball. Other names become “an enemy”.
+- Send `out_of_hearts` in place of the fatal hit or fall. Include `by` only for a `hit`
+  and `at` only for a `fall`. A star wins the run. For both outcomes, `secs`, `coins` and the
+  integer `beaten` describe time played, coins collected and enemies beaten in that run.
+- The four older events still work. For deaths, `cause` is `fall` or a hazard name, `here`
+  counts deaths in that area and `gap` gives seconds since the previous death when under five.
+  In these older events `n` counts deaths.
 
 The level description (each area's name and what it is) arrives once, in the player's participant
 metadata, which the game's token endpoint sets. It is appended to the narrator's instructions.
 
-### Player speech
+### Turn-taking
 
-The game publishes the player's mic. Scribe's server-side voice detection ends the player's turn
-after 0.6 seconds of silence, and the transcript goes to Claude as a normal user message. Event
-messages are prefixed with `[event]` so Claude can tell the two apart.
+The narrator speaks one line at a time. Event prompts start with `[event]`. All age limits
+start when the worker receives the packet.
 
-The player's voice wins over events, and nothing is answered late:
+- **Outcomes** get a prompt of their own. Grumple gloats over `out_of_hearts` and reacts to
+  `star` with one short, outraged sentence. An outcome clears waiting game events and cancels
+  a reply still in preparation. An audible line finishes first. Outcomes skip the usual second
+  of quiet and wait at most two seconds for a talking player.
+- **Moments** include falls, hits leaving one heart, deaths and checkpoints. They cancel
+  chatter that has yet to become audible, then wait until the player and narrator are free
+  and the narrator has been quiet for one second. The latest event of each kind goes into
+  one prompt, with repeated deaths counted.
+  A fall or a hit leaving one heart can start at most three seconds after arrival. If the
+  reply is still inaudible at six seconds, the worker cancels it. Deaths and stalls expire
+  after 15 seconds in the inbox. Checkpoints and finishes have no age limit. A newer queued
+  event replaces a waiting stall.
+- **Chatter** includes other hits, stomps and tail attacks. It starts only on arrival while
+  idle, with nobody talking, nothing waiting and ten seconds since the last line ended. The first
+  line can start immediately. Grumple gets a limit of eight words. The worker cancels chatter
+  still inaudible at four seconds.
 
-- If the player says three or more words while the narrator is still preparing an event reply
-  (nothing audible yet), that reply is dropped and the narrator answers the player instead. The
-  event stays in the chat history, so the answer can still refer to it. Shorter sounds, such as
-  "Ah!" on dying, leave the event reply alone.
-- Once the narrator is audible, the player cannot interrupt it, and mic audio is discarded until
-  it finishes. That keeps the narrator's own voice, coming out of the player's speakers, from
-  being transcribed and answered. What the player says over it is not answered afterwards.
+Scribe ends the player's turn after 0.6 seconds of silence. The worker submits the final
+transcript itself so it can hold the player's question until after an outcome. Three or more
+words, even in a partial transcript, take over an ordinary event reply before audio starts.
+Shorter sounds leave it alone. A pending outcome survives player speech and restarts.
 
-### Not talking over itself
+The first loud frame on the avatar track after quiet marks audible speech. The mic is muted
+during playback to avoid echo. The worker can interrupt an unfinished LiveKit handle, but
+cannot recall audio already delivered to the avatar. There are no delivery receipts or retries.
 
-The agent says one thing at a time. It starts a reply to events only when it is not thinking or
-speaking, the player is not mid-sentence, and the avatar's audio track has been quiet for
-1 second. Events that arrive in the meantime wait in an inbox that keeps at most one event per
-kind:
-
-- a newer event replaces an older one of the same kind; deaths keep a count ("died 3 times in a row")
-- any newer event cancels a waiting stall
-- deaths and stalls that have waited more than 15 seconds are dropped; checkpoints and the finish
-  are kept
-
-Whatever is left becomes a single reply.
+Run the offline tests with `python3 -B -m unittest`. They use fake LiveKit modules, a fake
+session and a simulated clock.
 
 ### Session length
 
@@ -68,8 +101,8 @@ Runway session and leaves, and the game joins a fresh room for a new session. Th
 leaves as soon as the player does.
 
 Per reply the agent logs the line Claude wrote with its word count, first token from Claude, first
-audio from ElevenLabs, and first audible audio on the avatar's track. For an event reply the times are in ms after it started on the
-batch; for a speech reply, after the final transcript arrived.
+audio from ElevenLabs, and first audible audio on the avatar's track. Times are in milliseconds
+from the start of reply generation, including for a player answer deferred until after an outcome.
 
 ## Narrator model
 
