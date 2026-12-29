@@ -70,13 +70,18 @@ All age limits start when the worker receives the packet.
   `star` with one short, outraged sentence. Both have a 12-word limit. An outcome clears
   waiting game events and cancels a reply still in preparation. An audible line finishes first.
   Outcomes skip the 0.4-second gap and wait at most two seconds for a talking player.
+  Each outcome gives Grumple one result statistic and asks for fresh wording. The run number
+  sets the initial choice. Audible outcomes advance the cycle through time, remaining hearts
+  (wins only), coins and enemies beaten, skipping missing or invalid values. With no usable
+  statistic, the prompt gives only the result.
 - **Moments** include falls, hits leaving one heart, deaths and checkpoints. They cancel
   chatter that has yet to become audible, then wait until the player and narrator are free
   and the narrator has been quiet for 0.4 seconds. The latest event of each kind goes into
   one prompt, with repeated deaths counted. The limit is eight words for the whole reply,
   including any legacy stall or finish.
-  A fall or a hit leaving one heart can start at most three seconds after arrival. If the
-  reply is still inaudible at six seconds, the worker cancels it. Deaths and stalls expire
+  A waiting fall or a hit leaving one heart takes priority over a waiting player reply.
+  It can start up to five seconds after arrival. If the reply is still inaudible at eight
+  seconds from arrival, the worker cancels it. Deaths and stalls expire
   after 15 seconds in the inbox. Checkpoints and finishes have no age limit. A newer queued
   event replaces a waiting stall.
 - **Chatter** includes other hits, stomps and tail attacks. It starts only on arrival while
@@ -84,10 +89,33 @@ All age limits start when the worker receives the packet.
   line can start immediately. Grumple gets a limit of eight words. The worker cancels chatter
   still inaudible at four seconds.
 
-Scribe ends the player's turn after 0.6 seconds of silence. The worker submits the final
-transcript itself so it can hold the player's question until after an outcome. Three or more
-words, even in a partial transcript, take over an ordinary event reply before audio starts.
-Shorter sounds leave it alone. A pending outcome survives player speech and restarts.
+### Player speech
+
+Scribe ends a turn after 0.6 seconds of silence. The worker ignores filler-only speech,
+including combinations of `yeah`, `yes`, `uh`, `um`, `ah`, `oh`, `ok`, `okay`, `right`,
+`all right` and `you know`, regardless of case or punctuation. Filler cannot interrupt a
+reply. Other speech of three or more words, even in a partial transcript, can take over
+an ordinary event reply before audio starts. Outcomes survive speech and restarts.
+
+Grumple answers the player in one sentence of at most ten words. Each final transcript
+keeps its own arrival time, even if an outcome interrupts the answer. Speech over five
+seconds old becomes background for the next reply. It never starts an answer, even if
+the player says something new. The worker stops all replies at the first line break
+before sending any second line to speech synthesis.
+
+### Context for the next line
+
+Valid events that got no line contribute one short background line to the next event or
+player reply. Grumple might see `Since your last line: beat 2 angry dumplings, fell once.`
+Counts include skipped chatter, replaced or expired events and replies canceled
+before audio. The worker groups long lists by action. The prompt tells Grumple to respect
+these facts and never claim an enemy survived without explicit evidence.
+
+Background never triggers a reply. The first audible frame clears only the facts used by
+that reply. New drops during preparation carry forward. A new run clears missed gameplay
+facts, and late events from older runs cannot repopulate them. Chat history continues.
+
+### Playback
 
 The first loud frame on the avatar track after quiet marks audible speech. The mic is muted
 during playback to avoid echo. A pause alone cannot start another reply. The worker waits for
@@ -119,8 +147,9 @@ drop type=hit age_ms=4000 reason=audio_deadline
 
 - Both ages measure milliseconds since receipt. The first ends at the start of generation
   and the second at the first loud avatar frame. In a batch, comma-separated ages match the
-  event types in order. For `speech`, ages start at the first unanswered final transcript.
-- `words` counts generated words. `speaking_ms` spans the first to last loud avatar frame,
+  event types in order. For `speech`, ages start at the first fresh final transcript in the
+  reply. An expired transcript produces a `drop type=speech` record with reason `stale`.
+- `words` counts words after clipping. `speaking_ms` spans the first to last loud avatar frame,
   including pauses between words and excluding trailing quiet. If no onset was detected,
   both audio measurements are `na`.
 - A canceled generation produces one reply record and a drop for each affected event.
@@ -146,10 +175,10 @@ Back to Opus:
 lk agent update-secrets --secrets "HECKLE_LLM_MODEL=claude-opus-5-5"
 ```
 
-The session uses two clients for the same configured model and shares one chat history.
-Event replies use a 30-output-token cap. Player replies use 60. This applies to both Haiku
-and Opus. The word limits are prompt instructions, so actual word counts can vary. Haiku
-still gets the extra limit of two sentences and 25 words for replies to player speech.
+The session uses one model client and one chat history. Haiku and Opus both have a cap of
+60 output tokens for every reply. Event word limits are prompt instructions. For player
+replies the worker also cuts the text stream at the first sentence or ten words, whichever
+comes first. Reply logs count only words passed through to speech synthesis.
 
 ## Deploy
 
