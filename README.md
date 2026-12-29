@@ -62,17 +62,19 @@ metadata, which the game's token endpoint sets. It is appended to the narrator's
 
 ### Turn-taking
 
-The narrator speaks one line at a time. Event prompts start with `[event]`. All age limits
-start when the worker receives the packet.
+The narrator speaks one line at a time. Event prompts start with `[event]` and end with a
+request to pick one fact and keep to the word limit. Even a batch gets one punchline.
+All age limits start when the worker receives the packet.
 
 - **Outcomes** get a prompt of their own. Grumple gloats over `out_of_hearts` and reacts to
-  `star` with one short, outraged sentence. An outcome clears waiting game events and cancels
-  a reply still in preparation. An audible line finishes first. Outcomes skip the usual second
-  of quiet and wait at most two seconds for a talking player.
+  `star` with one short, outraged sentence. Both have a 12-word limit. An outcome clears
+  waiting game events and cancels a reply still in preparation. An audible line finishes first.
+  Outcomes skip the 0.4-second gap and wait at most two seconds for a talking player.
 - **Moments** include falls, hits leaving one heart, deaths and checkpoints. They cancel
   chatter that has yet to become audible, then wait until the player and narrator are free
-  and the narrator has been quiet for one second. The latest event of each kind goes into
-  one prompt, with repeated deaths counted.
+  and the narrator has been quiet for 0.4 seconds. The latest event of each kind goes into
+  one prompt, with repeated deaths counted. The limit is eight words for the whole reply,
+  including any legacy stall or finish.
   A fall or a hit leaving one heart can start at most three seconds after arrival. If the
   reply is still inaudible at six seconds, the worker cancels it. Deaths and stalls expire
   after 15 seconds in the inbox. Checkpoints and finishes have no age limit. A newer queued
@@ -88,8 +90,12 @@ words, even in a partial transcript, take over an ordinary event reply before au
 Shorter sounds leave it alone. A pending outcome survives player speech and restarts.
 
 The first loud frame on the avatar track after quiet marks audible speech. The mic is muted
-during playback to avoid echo. The worker can interrupt an unfinished LiveKit handle, but
-cannot recall audio already delivered to the avatar. There are no delivery receipts or retries.
+during playback to avoid echo. A pause alone cannot start another reply. The worker waits for
+the LiveKit handle to finish, the agent to stop speaking, the synthesized audio duration to
+elapse from avatar onset and at least 0.3 seconds of quiet on the avatar track. The 0.4-second
+gap for ordinary events runs from the later of the last loud frame and local speech ending.
+Outcomes skip that gap. The worker cannot recall audio already delivered to the avatar.
+There are no delivery receipts or retries.
 
 Run the offline tests with `python3 -B -m unittest`. They use fake LiveKit modules, a fake
 session and a simulated clock.
@@ -100,15 +106,33 @@ Runway caps a session at 5 minutes. No reply starts after 270 seconds; the agent
 Runway session and leaves, and the game joins a fresh room for a new session. The agent also
 leaves as soon as the player does.
 
-Per reply the agent logs the line Claude wrote with its word count, first token from Claude, first
-audio from ElevenLabs, and first audible audio on the avatar's track. Times are in milliseconds
-from the start of reply generation, including for a player answer deferred until after an outcome.
+### Reading the pacing logs
+
+The worker logs one `reply` line when each started reply ends and one `drop` line per discarded
+event. These lines contain no IDs, prompts, transcripts or generated text. For example,
+
+```text
+reply type=fall start_age_ms=350 audible_age_ms=1830 words=6 speaking_ms=1470
+drop type=stomp age_ms=0 reason=busy
+drop type=hit age_ms=4000 reason=audio_deadline
+```
+
+- Both ages measure milliseconds since receipt. The first ends at the start of generation
+  and the second at the first loud avatar frame. In a batch, comma-separated ages match the
+  event types in order. For `speech`, ages start at the first unanswered final transcript.
+- `words` counts generated words. `speaking_ms` spans the first to last loud avatar frame,
+  including pauses between words and excluding trailing quiet. If no onset was detected,
+  both audio measurements are `na`.
+- A canceled generation produces one reply record and a drop for each affected event.
+  Count audible replies by filtering out `audible_age_ms=na`. A drop records age at discard
+  and a reason such as `chatter_gap`, `replaced`, `stale`, `moment`, `outcome` or `player_speech`.
+  Repeated deaths folded into a count use the latest death's age in a reply. If the whole
+  batch is dropped, each death gets its own drop record with its own age.
 
 ## Narrator model
 
 `agent.py` reads `HECKLE_LLM_MODEL` and falls back to `claude-opus-5-5` when it is unset or empty.
-On LiveKit Cloud it is an agent secret; setting it restarts the agent. The agent logs the model
-when a player joins.
+On LiveKit Cloud changing this agent secret restarts the agent.
 
 Switch to Haiku:
 
@@ -122,13 +146,10 @@ Back to Opus:
 lk agent update-secrets --secrets "HECKLE_LLM_MODEL=claude-opus-5-5"
 ```
 
-Haiku runs long, so any model with "haiku" in its name gets two extras. Opus gets neither: its
-prompt is unchanged and it has no cap.
-
-- A length rule appended to the prompt: one sentence of at most 15 words for an event, at most two
-  sentences and 25 words for a reply to the player.
-- A hard cap of 60 output tokens, about 30 spoken words. A reply that reaches it stops there, and
-  its log line says `CUT OFF by the token cap`.
+The session uses two clients for the same configured model and shares one chat history.
+Event replies use a 30-output-token cap. Player replies use 60. This applies to both Haiku
+and Opus. The word limits are prompt instructions, so actual word counts can vary. Haiku
+still gets the extra limit of two sentences and 25 words for replies to player speech.
 
 ## Deploy
 
