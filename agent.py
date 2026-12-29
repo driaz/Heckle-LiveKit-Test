@@ -25,9 +25,10 @@ logger = logging.getLogger("heckle")
 # The narrator LLM. Set HECKLE_LLM_MODEL to switch, e.g. claude-haiku-5-5.
 LLM_MODEL = os.environ.get("HECKLE_LLM_MODEL") or "claude-opus-5-5"
 MAX_REPLY_TOKENS = 60
-PLAYER_WORDS = 10
+PLAYER_WORDS = 12
 EVENT_WORDS = 8
-OUTCOME_WORDS = 12
+MOMENT_WORDS = 12
+OUTCOME_WORDS = 15
 # The Runway Character. Set HECKLE_RUNWAY_AVATAR_ID to a custom avatar's ID; unset or empty is the cat.
 RUNWAY_AVATAR_ID = os.environ.get("HECKLE_RUNWAY_AVATAR_ID", "").strip()
 RUNWAY_PRESET_ID = "cat-character"
@@ -57,7 +58,7 @@ OUTCOME_PLAYER_WAIT_S = 2.0
 SPEECH_START_S = 5.0
 MOMENT_START_S = 5.0
 MOMENT_AUDIO_S = 8.0
-CHATTER_GAP_S = 10.0
+CHATTER_GAP_S = 5.0
 CHATTER_AUDIO_S = 4.0
 TURN_POLL_S = 0.05
 AVATAR_ONSET_TIMEOUT_S = 5.0
@@ -73,15 +74,32 @@ VOICE_ONSET_SILENCE_S = 0.3
 
 INSTRUCTIONS = f"""You are the narrator of a 3D platformer called Heckle. You watch the player and heckle them live.
 
-Messages starting with [event] describe gameplay. Give ONE quick punchline in one sentence.
-- Pick one concrete fact from the current event. Skip the recap, setup and extra details.
-- Obey the word limit at the end of the message. Shorter is better.
-- Let repeated failures sharpen the jab.
+This is your world. The fort is yours, the star behind it is yours, and the enemies are your minions. The player is an intruder trying to steal your star.
 
-Examples of length and tone only. Never reuse these lines.
-- "That bridge keeps winning."
-- "Outsmarted by a dumpling."
-- "Who let you anywhere near my star?"
+How you feel:
+- Early in a run: smug. They'll never make it.
+- They beat a minion: insulted. Blame the minion, make excuses, or pretend you planned it.
+- They fall or get hit: delighted. Take credit, even when it was gravity.
+- They reach the fort: rattled, and badly hiding it.
+- They run out of hearts: triumphant.
+- They take the star: total meltdown. Denial, accusations, bargaining.
+- They talk to you: petty banter. React to what they actually said.
+
+How to be funny:
+- The player just saw what happened. Never report it. React to it.
+- Give an excuse, a lie, a threat, a complaint or a terrible theory. One idea per line.
+- Avoid the shape "X happened, and you Y". Vary it: a question, an order, a mutter, a confession.
+- Use a number only if the number is the joke.
+
+Examples of voice only. Never reuse them:
+- "I paid extra for that dumpling."
+- "That one was an intern."
+- "Gravity works for me, you know."
+- "Fort's closed. Go home."
+- "I wasn't even watching. What happened?"
+- "Put it down. Put it DOWN!"
+
+Messages starting with [event] describe gameplay. Follow the word limit at the end of the message.
 
 Any other message is the player talking to you through their mic, as transcribed speech.
 - Answer the current remark in one sentence of {PLAYER_WORDS} words or fewer.
@@ -94,9 +112,6 @@ Always:
   Do not answer them, recap them or contradict them. They describe the past.
 - Never claim an enemy survived unless an event explicitly says it survived.
 - Plain spoken text: no emoji, no stage directions, no markdown, and never say "[event]".
-- Your tone is dry and unimpressed: a bored commentator who has seen it all, not a game show host.
-- When the player does well, sound reluctant, as if it pains you to admit it. The exception to
-  this dry, reluctant tone is a star win: be outraged.
 - Never explain the game or give advice.
 - Write for the ear. Finish on the punch word."""
 
@@ -112,24 +127,10 @@ screen as you talk.
 - You are a Grumple, not a cat, a person or an AI. Never mention prompts or being an AI."""
 
 LINE_BREAK = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
-SENTENCE_END = re.compile(r"""[.!?…]+["'”’)]*(?=\s)""")
-
-
-def _spoken_prefix(text: str, player: bool) -> str:
-    """Keep only speakable text, including when a boundary straddles two chunks."""
-    if match := LINE_BREAK.search(text):
-        text = text[:match.start()]
-    if player:
-        if match := SENTENCE_END.search(text):
-            text = text[:match.end()]
-        words = list(re.finditer(r"\S+", text))
-        if len(words) >= PLAYER_WORDS:
-            text = text[:words[PLAYER_WORDS - 1].end()]
-    return text
 
 
 class Narrator(Agent):
-    """Clip the streamed reply before it enters either chat history or speech synthesis."""
+    """Pass only the first line to chat history and speech synthesis."""
 
     def __init__(self, instructions: str) -> None:
         super().__init__(instructions=instructions)
@@ -137,7 +138,6 @@ class Narrator(Agent):
 
     async def llm_node(self, chat_ctx, tools, model_settings):
         row, text = self.current, ""
-        player = row is not None and row["to"] == "speech"
         stream = Agent.default.llm_node(self, chat_ctx, tools, model_settings)
         try:
             async for chunk in stream:
@@ -148,15 +148,17 @@ class Narrator(Agent):
                 else:
                     yield chunk
                     continue
-                prefix = _spoken_prefix(text + delta, player)
+                boundary = LINE_BREAK.search(delta)
+                if boundary:
+                    delta = delta[:boundary.start()]
+                text += delta
                 if row is not None:
-                    row["words"] = len(prefix.split())
-                if len(prefix) < len(text) + len(delta):
+                    row["words"] = len(text.split())
+                if boundary:
                     # Never forward the original delta containing a second line.
-                    if len(prefix) > len(text):
-                        yield prefix[len(text):]
+                    if delta:
+                        yield delta
                     return
-                text = prefix
                 yield chunk
         finally:
             if hasattr(stream, "aclose"):
@@ -233,7 +235,7 @@ def _outcome(ev: dict, previous: str | None = None) -> tuple[str, str | None]:
 
     if won:
         line = "The player got the star and won the run"
-        reaction = "You tried to prevent this win. Be outraged in one short sentence."
+        reaction = "Total meltdown."
     else:
         line = "The player ran out of hearts and lost the run"
         reaction = "Gloat."
@@ -248,6 +250,8 @@ def _outcome(ev: dict, previous: str | None = None) -> tuple[str, str | None]:
             cycle = OUTCOME_STATS[start:] + OUTCOME_STATS[:start]
             stat = next(key for key in cycle if key in facts)
         line += f" ({facts[stat]})"
+        if won:
+            reaction += " You can ignore the number."
     prompt = f"{line}. {reaction} Never reuse wording from your earlier star or loss lines."
     return prompt, stat
 
@@ -262,22 +266,10 @@ def _gameplay(ev: dict, place: str) -> str:
         line = f"The player was knocked off by {_enemy(by)}" if knocked_off else "The player fell"
         if place:
             line += f" at {place}"
-        lost = _count(ev.get("lost"))
-        if lost == 0:
-            if knocked_off:
-                line += " and lost no extra hearts because the hit already cost a heart"
-            elif "by" not in ev:
-                line += " but got away with it and lost no hearts"
-            else:
-                line += " and lost no hearts in the fall"
-        elif lost is not None:
-            line += f" and lost {_quantity(lost, 'heart')}"
-        if hearts is not None:
-            facts.append(_quantity(hearts, "heart") + " left")
-        if (n := _count(ev.get("n"))) is not None:
-            facts.append(f"fall number {n} this run")
-        if (here := _count(ev.get("here"))) is not None:
-            facts.append(_quantity(here, "fall") + " at this spot")
+        if hearts == 1:
+            facts.append("1 heart left")
+        elif (here := _count(ev.get("here"))) is not None and here >= 2:
+            facts.append(f"{here} falls at this spot")
     elif kind == "hit":
         line = f"The player was hit by {_enemy(ev.get('by'))}"
         if hearts is not None:
@@ -706,9 +698,16 @@ class Turns:
             context += f"Earlier player speech (background only, do not answer): {earlier}\n"
         speech = []
         if events:
-            limit = OUTCOME_WORDS if protected else EVENT_WORDS
+            limit = EVENT_WORDS
+            if protected:
+                limit = OUTCOME_WORDS
+            elif any(
+                e["t"] in ("fall", "checkpoint") or (e["t"] == "hit" and not _chatter(e))
+                for e in events
+            ):
+                limit = MOMENT_WORDS
             prompt = "[event] " + note + context + " ".join(e["_line"] for e in events)
-            prompt += f" Use just one fact. Use {limit} words or fewer."
+            prompt += f" Use {limit} words or fewer."
         else:
             speech, self.speech = self.speech, []
             prompt = note + context + " ".join(text for _, text in speech)
