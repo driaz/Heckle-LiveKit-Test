@@ -59,7 +59,8 @@ CHATTER_WORDS = 8
 TURN_POLL_S = 0.05
 AVATAR_ONSET_TIMEOUT_S = 5.0
 OUTCOMES = ("star", "out_of_hearts")
-RUN_EVENTS = ("fall", "hit", "stomp")
+ATTACKS = ("stomp", "tail")
+RUN_EVENTS = ("fall", "hit", *ATTACKS)
 ENEMIES = ("tiny troublemaker", "angry dumpling", "grumpy cube", "puffball")
 # int16 peak above which a frame of the avatar's audio track counts as speech
 VOICE_PEAK_THRESHOLD = 1000
@@ -176,7 +177,7 @@ def _quantity(n: int | float, noun: str) -> str:
 
 
 def _chatter(ev: dict) -> bool:
-    return ev["t"] == "stomp" or (ev["t"] == "hit" and _count(ev.get("hearts")) != 1)
+    return ev["t"] in ATTACKS or (ev["t"] == "hit" and _count(ev.get("hearts")) != 1)
 
 
 def _gameplay(ev: dict, place: str) -> str:
@@ -184,10 +185,19 @@ def _gameplay(ev: dict, place: str) -> str:
     hearts = _count(ev.get("hearts"))
     facts = []
     if kind == "fall":
-        line = "The player fell" + (f" at {place}" if place else "")
+        by = ev.get("by")
+        knocked_off = isinstance(by, str) and bool(by.strip())
+        line = f"The player was knocked off by {_enemy(by)}" if knocked_off else "The player fell"
+        if place:
+            line += f" at {place}"
         lost = _count(ev.get("lost"))
         if lost == 0:
-            line += " but got away with it and lost no hearts"
+            if knocked_off:
+                line += " and lost no extra hearts because the hit already cost a heart"
+            elif "by" not in ev:
+                line += " but got away with it and lost no hearts"
+            else:
+                line += " and lost no hearts in the fall"
         elif lost is not None:
             line += f" and lost {_quantity(lost, 'heart')}"
         if hearts is not None:
@@ -200,8 +210,12 @@ def _gameplay(ev: dict, place: str) -> str:
         line = f"The player was hit by {_enemy(ev.get('by'))}"
         if hearts is not None:
             facts.append(_quantity(hearts, "heart") + " left")
-    elif kind == "stomp":
-        line = f"The player stomped on {_enemy(ev.get('on'))}"
+    elif kind in ATTACKS:
+        enemy = _enemy(ev.get("on"))
+        if kind == "tail":
+            line = f"The player hit {enemy} with their tail"
+        else:
+            line = f"The player stomped on {enemy}"
         if ev.get("beaten") is True:
             line += " and beat it"
         elif ev.get("beaten") is False:
@@ -294,6 +308,11 @@ def parse_event(data: bytes) -> dict | None:
     if not isinstance(ev, dict):
         return None
     ev = {k: v for k, v in ev.items() if not k.startswith("_")}
+    if ev.get("t") == "out_of_hearts":
+        if ev.get("cause") != "hit":
+            ev.pop("by", None)
+        if ev.get("cause") != "fall":
+            ev.pop("at", None)
     if ev.get("t") != "run" and describe(ev) is None:
         return None
     return ev
@@ -311,6 +330,10 @@ class Reply:
     @property
     def outcome(self) -> bool:
         return bool(self.events and self.events[0]["t"] in OUTCOMES)
+
+    @property
+    def chatter(self) -> bool:
+        return bool(self.events and _chatter(self.events[0]))
 
 
 class Turns:
@@ -389,6 +412,9 @@ class Turns:
         self.waiting.pop("stall", None)
         self.waiting.pop(kind, None)
         self.waiting[kind] = ev
+        # Ordinary hits returned above, so a hit here leaves one heart.
+        if kind in ("fall", "hit", "death", "checkpoint") and self.active and self.active.chatter:
+            self._cancel()
 
     def _cancel(self) -> None:
         reply = self.active

@@ -31,9 +31,15 @@ def packet(kind, **fields):
 
 
 FALL = dict(run=2, at="<area>", lost=1, hearts=3, n=2, here=2)
+KNOCKOFF = dict(run=2, at="<area>", lost=0, hearts=3, n=3, here=1, by="puffball")
+KNOCKOFF_LINE = (
+    "The player was knocked off by puffball at <area> and lost no extra hearts because the hit "
+    "already cost a heart (3 hearts left, fall number 3 this run, 1 fall at this spot)."
+)
 HIT = dict(run=2, by="puffball", hearts=2)
 STOMP = dict(run=2, on="grumpy cube", beaten=True)
-LOSS = dict(run=2, cause="hit", by="puffball", at="<area>", secs=41, coins=12, beaten=3)
+TAIL = dict(run=2, on="angry dumpling", beaten=False)
+LOSS = dict(run=2, cause="hit", by="puffball", secs=41, coins=12, beaten=3)
 STAR = dict(run=2, secs=62, hearts=2, coins=18, beaten=4)
 
 
@@ -52,6 +58,9 @@ class Descriptions(unittest.TestCase):
                          "The player was hit by puffball (2 hearts left). Use 8 words or fewer.")
         self.assertEqual(self.line("stomp", **STOMP),
                          "The player stomped on grumpy cube and beat it. Use 8 words or fewer.")
+        self.assertEqual(self.line("tail", **TAIL),
+                         "The player hit angry dumpling with their tail but it survived. "
+                         "Use 8 words or fewer.")
         self.assertEqual(self.line("out_of_hearts", **LOSS),
                          "The player ran out of hearts and lost the run after a hit by puffball "
                          "(41 seconds, 12 coins, 3 enemies beaten). Gloat.")
@@ -59,6 +68,25 @@ class Descriptions(unittest.TestCase):
                          "The player got the star and won the run (62 seconds, 2 hearts left, "
                          "18 coins, 4 enemies beaten). You tried to prevent this win. "
                          "Be outraged in one short sentence.")
+
+    def test_knockoff_is_distinct_from_a_protected_fall(self):
+        self.assertEqual(self.line("fall", **KNOCKOFF), KNOCKOFF_LINE)
+        self.assertIn("got away with it", self.line("fall", lost=0))
+        self.assertEqual(self.line("fall", by="unknown", lost=1),
+                         "The player was knocked off by an enemy and lost 1 heart.")
+        self.assertEqual(self.line("fall", by="grumpy cube"),
+                         "The player was knocked off by grumpy cube.")
+        for bad in (None, [], {}, True, 0, "  "):
+            self.assertEqual(self.line("fall", by=bad, lost=0),
+                             "The player fell and lost no hearts in the fall.")
+
+    def test_loss_fields_depend_on_cause(self):
+        for cause, expected in (("hit", {"by": "puffball"}), ("fall", {"at": "Hill"}),
+                                ("other", {}), (None, {}), ([], {})):
+            with self.subTest(cause=cause):
+                ev = agent.parse_event(packet("out_of_hearts", cause=cause, by="puffball", at="Hill"))
+                self.assertEqual(ev, {"t": "out_of_hearts", "cause": cause, **expected})
+                self.assertEqual(agent.describe(ev), self.line("out_of_hearts", cause=cause, **expected))
 
     def test_variants(self):
         self.assertEqual(self.line("fall", lost=0, hearts=1),
@@ -68,7 +96,9 @@ class Descriptions(unittest.TestCase):
         self.assertEqual(self.line("stomp", on="tiny troublemaker", beaten=False),
                          "The player stomped on tiny troublemaker but it survived. "
                          "Use 8 words or fewer.")
-        self.assertEqual(self.line("out_of_hearts", cause="fall", at="  Sandy\n Hill ", by="puffball",
+        self.assertEqual(self.line("tail", on="puffball", beaten=True),
+                         "The player hit puffball with their tail and beat it. Use 8 words or fewer.")
+        self.assertEqual(self.line("out_of_hearts", cause="fall", at="  Sandy\n Hill ",
                                    secs=0, coins=1, beaten=1),
                          "The player ran out of hearts and lost the run after a fall at Sandy Hill "
                          "(0 seconds, 1 coin, 1 enemy beaten). Gloat.")
@@ -78,7 +108,7 @@ class Descriptions(unittest.TestCase):
 
     def test_optional_fields(self):
         for kind, fields in (("run", {"run": 2}), ("fall", FALL), ("hit", HIT), ("stomp", STOMP),
-                             ("out_of_hearts", LOSS), ("star", STAR)):
+                             ("tail", TAIL), ("out_of_hearts", LOSS), ("star", STAR)):
             with self.subTest(kind=kind):
                 base = self.line(kind)
                 self.assertEqual(self.line(kind, extra={"t": "death"}, **fields),
@@ -98,9 +128,11 @@ class Descriptions(unittest.TestCase):
             self.assertEqual(self.line("out_of_hearts", secs=bad), self.line("out_of_hearts"))
         for bad in (0, 1, "false"):
             self.assertEqual(self.line("stomp", beaten=bad), self.line("stomp"))
+            self.assertEqual(self.line("tail", beaten=bad), self.line("tail"))
         for bad in ("unknown", "puffball ", [], None):
             self.assertIn("an enemy", self.line("hit", by=bad))
             self.assertIn("an enemy", self.line("stomp", on=bad))
+            self.assertIn("an enemy", self.line("tail", on=bad))
             self.assertIn("an enemy", self.line("out_of_hearts", cause="hit", by=bad))
 
     def test_rejected_packets(self):
@@ -231,6 +263,77 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.step(0)
         self.assertIn("checkpoint", self.last.prompt)
         self.assertIn("fell", self.last.prompt)
+
+    def test_hit_then_knockoff_one_second_later_only_fall_is_heard(self):
+        self.send("hit", run=2, by="puffball", hearts=3)
+        hit = self.last
+        self.step(1)
+        self.send("fall", **KNOCKOFF)
+        self.assertTrue(hit.interrupted)
+        self.step(1)
+        self.voice(3)
+        self.end(6)
+        self.step(16)
+        self.assertEqual(self.heard, ["[event] " + KNOCKOFF_LINE])
+        self.assertEqual(len(self.session.handles), 2)
+
+    def test_each_moment_cancels_pending_chatter(self):
+        for kind, fields in (("fall", FALL), ("hit", {"hearts": 1}), ("death", {}),
+                             ("checkpoint", {"name": "Fort"})):
+            with self.subTest(kind=kind):
+                session = FakeSession()
+                turns = agent.Turns(session, SimpleNamespace(current=None), self.clock)
+                turns.ready = True
+                turns.receive(packet("tail", **TAIL))
+                pending = session.handles[0]
+                turns.receive(packet(kind, **fields))
+                self.assertTrue(pending.interrupted)
+                turns.step()
+                self.assertEqual(session.handles[1].prompt,
+                                 "[event] " + agent.describe({"t": kind, **fields}))
+
+    def test_moment_does_not_cut_off_audible_chatter(self):
+        self.send("tail", **TAIL)
+        self.voice(1)
+        self.send("checkpoint")
+        self.assertFalse(self.last.interrupted)
+        self.end(3)
+        self.step(4)
+        self.assertIn("checkpoint", self.last.prompt)
+
+    def test_tail_obeys_chatter_gap_deadline_and_restart(self):
+        self.send("run", run=2)
+        self.turns.last_end = 0
+        self.step(9.99)
+        self.send("tail", **TAIL)
+        self.step(10)
+        self.assertFalse(self.session.handles)
+        self.send("tail", **TAIL)
+        self.send("hit", **HIT)
+        self.send("stomp", **STOMP)
+        self.send("fall", run=1)
+        self.step(13.99)
+        self.assertFalse(self.last.interrupted)
+        self.assertEqual(len(self.session.handles), 1)
+        self.step(14)
+        self.assertTrue(self.last.interrupted)
+        self.send("tail", **TAIL)
+        self.assertEqual(len(self.session.handles), 2)
+        self.send("run", run=3)
+        self.assertTrue(self.last.interrupted)
+        self.send("tail", **TAIL)
+        self.assertEqual(len(self.session.handles), 2)
+
+    def test_moments_leave_pending_outcome_and_other_moments_alone(self):
+        self.send("fall")
+        self.step(0)
+        self.send("death")
+        self.assertFalse(self.last.interrupted)
+        self.send("star")
+        self.step(1)
+        self.send("checkpoint")
+        self.assertFalse(self.last.interrupted)
+        self.assertIn("got the star", self.last.prompt)
 
     def test_burst_two_seconds_to_audio_three_seconds_speaking(self):
         self.send("hit", **HIT)
@@ -439,7 +542,7 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.voice(1)
         self.end(3)
         self.step(13)
-        for kind in ("hit", "stomp", "fall"):
+        for kind in ("hit", "stomp", "tail", "fall"):
             self.send(kind, run=1)
         self.send("hit", run=1, hearts=1)
         self.step(14)

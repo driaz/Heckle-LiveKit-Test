@@ -21,9 +21,12 @@ Events are short JSON messages on the data topic `heckle.event`, sent by the pla
 | --- | --- |
 | Run | `{"t":"run","run":2}` |
 | Fall | `{"t":"fall","run":2,"at":"<area>","lost":1,"hearts":3,"n":2,"here":2}` |
+| Fall after a hit | `{"t":"fall","run":2,"at":"<area>","lost":0,"hearts":3,"n":3,"here":1,"by":"puffball"}` |
 | Hit | `{"t":"hit","run":2,"by":"puffball","hearts":2}` |
 | Stomp | `{"t":"stomp","run":2,"on":"grumpy cube","beaten":true}` |
+| Tail attack | `{"t":"tail","run":2,"on":"angry dumpling","beaten":false}` |
 | Out of hearts | `{"t":"out_of_hearts","run":2,"cause":"hit","by":"puffball","secs":41,"coins":12,"beaten":3}` |
+| Out of hearts after a fall | `{"t":"out_of_hearts","run":2,"cause":"fall","at":"<area>","secs":41,"coins":12,"beaten":3}` |
 | Star | `{"t":"star","run":2,"secs":62,"hearts":2,"coins":18,"beaten":4}` |
 | Death | `{"t":"death","cause":"fall","at":"The Wobbly Bridge","n":4,"here":3,"gap":2.1}` |
 | Stall | `{"t":"stall","at":"Start Island","secs":23}` |
@@ -37,16 +40,19 @@ is collapsed to one line and limited to 60 characters. Numbers must be nonnegati
 one million. New counts and run numbers must be integers.
 
 - `run` identifies a run within this session. On restart or replay, send a silent `run` marker.
-  The worker drops waiting and still-inaudible falls, hits and stomps from earlier runs and
-  ignores late ones. The same chat history continues. The first prompt for the new run
+  The worker drops waiting and still-inaudible falls, hits, stomps and tail attacks from
+  earlier runs and ignores late ones. Chat history continues. The first prompt for the new run
   announces its number. A loss from the previous run can still play after the restart.
-- A fall costs `lost` hearts. Zero means protection saved the player. `hearts` is the remaining
-  total, `n` counts falls this run and `here` counts falls at this spot this run.
-- For hits and stomps, `by` or `on` names a tiny troublemaker, angry dumpling, grumpy cube or
-  puffball. Other names become “an enemy”. On a stomp, boolean `beaten` says whether it lost.
-- Send `out_of_hearts` in place of the fatal hit or fall. Use `cause` of `hit` with `by`, or
-  `fall` with `at`. A star wins the run. For both outcomes, `secs`, `coins` and the integer
-  `beaten` describe time played, coins collected and enemies beaten in that run.
+- A fall costs `lost` hearts. If an enemy knocked the player off, `by` names the enemy and
+  `lost` is zero because the hit already cost a heart. Zero without `by` means protection
+  saved the player. `hearts` is the remaining total, `n` counts falls this run and `here`
+  counts falls at this spot this run.
+- The player's two attacks are `stomp` and `tail`. Both use `on` for the target and boolean
+  `beaten` for whether the player defeated it. Enemy names in `by` and `on` are tiny
+  troublemaker, angry dumpling, grumpy cube and puffball. Other names become “an enemy”.
+- Send `out_of_hearts` in place of the fatal hit or fall. Include `by` only for a `hit`
+  and `at` only for a `fall`. A star wins the run. For both outcomes, `secs`, `coins` and the
+  integer `beaten` describe time played, coins collected and enemies beaten in that run.
 - The four older events still work. For deaths, `cause` is `fall` or a hazard name, `here`
   counts deaths in that area and `gap` gives seconds since the previous death when under five.
   In these older events `n` counts deaths.
@@ -63,14 +69,16 @@ start when the worker receives the packet.
   `star` with one short, outraged sentence. An outcome clears waiting game events and cancels
   a reply still in preparation. An audible line finishes first. Outcomes skip the usual second
   of quiet and wait at most two seconds for a talking player.
-- **Moments** wait until the player and narrator are free and the narrator has been quiet for
-  one second. The latest event of each kind goes into one prompt, with repeated deaths counted.
+- **Moments** include falls, hits leaving one heart, deaths and checkpoints. They cancel
+  chatter that has yet to become audible, then wait until the player and narrator are free
+  and the narrator has been quiet for one second. The latest event of each kind goes into
+  one prompt, with repeated deaths counted.
   A fall or a hit leaving one heart can start at most three seconds after arrival. If the
   reply is still inaudible at six seconds, the worker cancels it. Deaths and stalls expire
   after 15 seconds in the inbox. Checkpoints and finishes have no age limit. A newer queued
   event replaces a waiting stall.
-- **Chatter** includes other hits and all stomps. It starts only on arrival, while idle, with
-  nobody talking, nothing waiting and at least ten seconds since the last line ended. The first
+- **Chatter** includes other hits, stomps and tail attacks. It starts only on arrival while
+  idle, with nobody talking, nothing waiting and ten seconds since the last line ended. The first
   line can start immediately. Grumple gets a limit of eight words. The worker cancels chatter
   still inaudible at four seconds.
 
