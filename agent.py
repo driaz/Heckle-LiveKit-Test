@@ -23,7 +23,7 @@ from livekit.plugins import anthropic, elevenlabs, runway
 
 logger = logging.getLogger("heckle")
 
-# The narrator LLM. Set HECKLE_LLM_MODEL to switch, e.g. claude-haiku-5-5.
+# One model serves the whole session. The optional big model takes priority.
 LLM_MODEL = os.environ.get("HECKLE_LLM_MODEL") or "claude-opus-5-5"
 LLM_MODEL_BIG = os.environ.get("HECKLE_LLM_MODEL_BIG", "").strip()
 MAX_REPLY_TOKENS = 60
@@ -41,10 +41,13 @@ MAX_FIELD_CHARS = 60
 MAX_LEVEL_GUIDE_CHARS = 4000
 MAX_NAMED_FACT_CHARS = 120
 
-# Runway caps a session at 5 minutes. No reply starts after the budget, so none is cut off by the
-# cap; the job then ends and the game joins a fresh room for a new session.
+# Stop at a natural break when possible. Only an already accepted outcome
+# can use the tail of the avatar session, leaving a second to shut down.
 AVATAR_MAX_DURATION_S = 295
-EVENT_BUDGET_S = 270
+FINISH_AFTER_S = 200
+EVENT_BUDGET_S = 285
+FINAL_OUTCOME_LIMIT_S = AVATAR_MAX_DURATION_S - 1
+SHUTDOWN_LIMIT_S = AVATAR_MAX_DURATION_S - 0.5
 AVATAR_READY_TIMEOUT_S = 60
 # Ordinary waiting events need this much quiet. Outcomes skip the gap.
 GAP_AFTER_SPEECH_S = 0.4
@@ -121,12 +124,12 @@ How to be funny:
 - One thought, then stop. No second sentence that explains, warns or softens the joke.
 - Never open with "Ha", "Fine", "Oh", "Ugh" or "No, no, no". Never open two lines the same way.
 - Short beats clever. Six words is plenty.
+- Never call enemies interns.
 - The cue "This run's bit" is your running joke, not player speech. Use it in about one line in three,
   build on it, and never explain it. Leave earlier runs' bits behind.
 
 Examples of voice only. Never reuse them:
 - "I paid extra for that dumpling."
-- "That one was an intern."
 - "Gravity works for me, you know."
 - "Fort's closed. Go home."
 - "I wasn't even watching. What happened?"
@@ -181,10 +184,8 @@ class Narrator(Agent):
     def __init__(self, instructions: str) -> None:
         super().__init__(instructions=instructions)
         self.current: dict | None = None  # timings of the reply in progress
-        self.big_llm = _model(LLM_MODEL_BIG, MAX_BIG_REPLY_TOKENS) if LLM_MODEL_BIG else None
 
     async def _chunks(self, row, chat_ctx, tools):
-        client = self.big_llm if row["big"] else self.session.llm
         haiku = "haiku" in row["model"].lower()
         kwargs = {}
         if row["big"]:
@@ -194,7 +195,7 @@ class Narrator(Agent):
             }
         elif haiku:
             kwargs["extra_kwargs"] = {"thinking": {"type": "disabled"}}
-        async with client.chat(chat_ctx=_text_history(chat_ctx), tools=tools, **kwargs) as stream:
+        async with self.session.llm.chat(chat_ctx=_text_history(chat_ctx), tools=tools, **kwargs) as stream:
             async for chunk in stream:
                 yield chunk
 
@@ -550,7 +551,10 @@ class Turns:
         self.announce_run = False
         self.last_loud = self.last_end = float("-inf")
         self.ready = self.closed = False
-        self.stop_at = clock() + EVENT_BUDGET_S
+        started = clock()
+        self.finish_after = started + FINISH_AFTER_S
+        self.stop_at = started + EVENT_BUDGET_S
+        self.hard_stop_at = started + FINAL_OUTCOME_LIMIT_S
         self.replies = 0
         self.wake = asyncio.Event()
 
@@ -701,6 +705,8 @@ class Turns:
             self.session.input.set_audio_enabled(True)
 
     def close(self) -> None:
+        if self.closed:
+            return
         self.closed = True
         self.wake.set()
         reason = "budget" if self.clock() >= self.stop_at else "closed"
@@ -709,6 +715,8 @@ class Turns:
             self._release(reason)
 
     def on_player_speech(self, ev) -> None:
+        if self.closed:
+            return
         self.wake.set()
         text = ev.transcript.strip()
         reply = self.active
@@ -767,9 +775,18 @@ class Turns:
     def _talking(self) -> bool:
         return self.transcribing or self.session.user_state == "speaking"
 
+    def _outcome_waiting(self) -> bool:
+        return any(kind in self.waiting for kind in OUTCOMES)
+
+    def _session_deadline(self) -> float:
+        # A player or a line already playing can hold a timely outcome in the inbox.
+        if (self.active and self.active.outcome) or self._outcome_waiting():
+            return self.hard_stop_at
+        return self.stop_at
+
     def _free(self) -> bool:
         return (
-            self.ready and not self.closed and self.clock() < self.stop_at
+            self.ready and not self.closed and self.clock() < self._session_deadline()
             and self.active is None and self.session.agent_state in ("idle", "listening")
         )
 
@@ -801,12 +818,10 @@ class Turns:
              for e in events if e["t"] in RUN_EVENTS),
             default=None,
         )
-        # Chatter is always a standalone enemy event. All other turns can use big.
-        big = bool(LLM_MODEL_BIG and not (events and _chatter(events[0])))
         row = {
             "kind": ",".join(e["t"] for e in events) or "speech",
-            "model": LLM_MODEL_BIG if big else LLM_MODEL,
-            "big": big, "fired": now,
+            "model": LLM_MODEL_BIG or LLM_MODEL,
+            "big": bool(LLM_MODEL_BIG), "fired": now,
         }
         self.narrator.current = row
         try:
@@ -845,7 +860,10 @@ class Turns:
             played = now >= reply.row["voice"] + reply.row["audio_s"]
             quiet = now >= self.last_loud + VOICE_ONSET_SILENCE_S
             if played and self.session.agent_state != "speaking" and quiet:
-                self._release()
+                if reply.outcome and now >= self.finish_after and not self._outcome_waiting():
+                    self.close()
+                else:
+                    self._release()
         elif reply.cancelled or reply.handle.interrupted:
             self._release("interrupted")
         elif reply.row.get("empty"):
@@ -855,7 +873,12 @@ class Turns:
 
     def step(self) -> None:
         now = self.clock()
+        if self.closed:
+            return
         self._advance(now)
+        if now >= self._session_deadline():
+            self.close()
+            return
         if not self._free():
             return
         self._expire_speech(now)
@@ -884,15 +907,17 @@ class Turns:
 
     async def serve(self) -> None:
         self.ready = True
-        while not self.closed and (self.active or self.clock() < self.stop_at):
+        while not self.closed:
             self.wake.clear()
             self.step()
+            if self.closed:
+                break
             # Wake immediately on input and state changes. Poll only while waiting
             # for a handle or a turn, and never sleep past an audio or player limit.
             now = self.clock()
-            delay = self.stop_at - now
+            delay = self._session_deadline() - now
             if self.active or self.waiting or self.speech:
-                delay = TURN_POLL_S
+                delay = min(delay, TURN_POLL_S)
             if self.active and self.active.deadline is not None:
                 remaining = self.active.deadline - now
                 if remaining > 0:
@@ -908,17 +933,17 @@ class Turns:
                 pass
 
 
-def _model(name: str, max_tokens: int):
+def _model():
     return anthropic.LLM(
-        model=name,
+        model=LLM_MODEL_BIG or LLM_MODEL,
         api_key=os.environ["HECKLE_ANTHROPIC_API_KEY"],
-        max_tokens=max_tokens,
+        max_tokens=MAX_BIG_REPLY_TOKENS if LLM_MODEL_BIG else MAX_REPLY_TOKENS,
     )
 
 
 def new_agent_session() -> AgentSession:
     return AgentSession(
-        llm=_model(LLM_MODEL, MAX_REPLY_TOKENS),
+        llm=_model(),
         stt=elevenlabs.STT(
             model="scribe_v2_realtime",
             language_code="en",
@@ -943,6 +968,19 @@ def new_agent_session() -> AgentSession:
             api_key=os.environ["ELEVENLABS_API_KEY"],  # plugin's own default is ELEVEN_API_KEY
         ),
     )
+
+
+async def _before_deadline(operation, deadline: float) -> None:
+    """Bound SDK calls even if cancellation itself takes time."""
+    task = asyncio.create_task(operation)
+    try:
+        done, _ = await asyncio.wait([task], timeout=max(0, deadline - time.perf_counter()))
+        if not done:
+            raise asyncio.TimeoutError
+        task.result()
+    finally:
+        if not task.done():
+            task.cancel()
 
 
 async def entrypoint(ctx: JobContext) -> None:
@@ -1010,8 +1048,8 @@ async def entrypoint(ctx: JobContext) -> None:
     ctx.room.on("data_received", on_data)
     ctx.room.on("participant_disconnected", on_participant_left)
     ctx.room.on("track_subscribed", on_track)
-    try:
-        avatar_started = time.perf_counter()
+
+    async def start() -> None:
         await avatar.start(session, room=ctx.room)
         await session.start(
             agent=narrator,
@@ -1027,18 +1065,29 @@ async def entrypoint(ctx: JobContext) -> None:
         except asyncio.TimeoutError:
             logger.warning("no avatar video after %d s, narrating anyway", AVATAR_READY_TIMEOUT_S)
 
+    avatar_started = time.perf_counter()
+    try:
+        await _before_deadline(start(), turns.stop_at)
         await turns.serve()
+    except asyncio.TimeoutError:
+        logger.warning("session startup timed out")
     except RuntimeError:
         logger.warning("session ended early")
     finally:
         turns.close()
         logger.info("ending after %d event replies", turns.replies)
-        await session.aclose()
-        if narrator.big_llm is not None:
-            await narrator.big_llm.aclose()
-        await avatar.aclose()  # ends the Runway session
         for task in watchers:
             task.cancel()
+        # Close the avatar immediately, even if local playout is stuck.
+        deadline = avatar_started + SHUTDOWN_LIMIT_S
+        results = await asyncio.gather(
+            _before_deadline(avatar.aclose(), deadline),
+            _before_deadline(session.aclose(), deadline),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                logger.warning("session cleanup failed (%s)", type(result).__name__)
     ctx.shutdown("narrator session finished")
 
 

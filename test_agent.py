@@ -303,26 +303,25 @@ class ModelRouting(unittest.IsolatedAsyncioTestCase):
     async def test_model_routes_caps_context_and_length_rules(self):
         base = "claude-haiku-5-5"
         for big in ("", "claude-opus-5-5", "claude-haiku-5-5"):
-            for kind, fields, enemy_line in (
-                ("hit", {"hearts": 2}, True), ("tail", {}, True), ("stomp", {}, True),
-                ("hit", {"hearts": 1}, False), ("fall", {}, False), ("checkpoint", {}, False),
-                ("star", {}, False), ("out_of_hearts", {}, False), ("speech", {}, False),
-                ("death", {}, False), ("stall", {"secs": 6}, False), ("finish", {}, False),
+            for kind, fields in (
+                ("hit", {"hearts": 2}), ("tail", {}), ("stomp", {}),
+                ("hit", {"hearts": 1}), ("fall", {}), ("checkpoint", {}),
+                ("star", {}), ("out_of_hearts", {}), ("speech", {}),
+                ("death", {}), ("stall", {"secs": 6}), ("finish", {}),
             ):
                 with self.subTest(kind=kind, fields=fields, big=big):
                     answer = ["Outsmar", SimpleNamespace(delta=SimpleNamespace(
                         content="ted by a dumpling.\nNever speak this."))]
                     turns, clients = self.start(kind, answer, big=big, **fields)
-                    use_big = big and not enemy_line
-                    name, cap = (big, 300) if use_big else (base, 60)
-                    self.assertEqual(len(clients), 2 if big else 1)
+                    name, cap = (big, 300) if big else (base, 60)
+                    self.assertEqual(list(clients), [(name, cap)])
                     narrator = turns.narrator
                     context, tools = FakeChatContext(), []
                     output = [c async for c in narrator.llm_node(context, tools, None)]
                     self.assertEqual(output, ["Outsmar", "ted by a dumpling."])
                     self.assertEqual(narrator.current["words"], 4)
                     options = {"thinking": {"type": "disabled" if "haiku" in name else "adaptive"}}
-                    if use_big:
+                    if big:
                         options["output_config"] = {"effort": "low"}
                     self.assertEqual(clients[name, cap].calls, [(context, tools, options)])
                     self.assertEqual(sum(len(c.calls) for c in clients.values()), 1)
@@ -342,7 +341,7 @@ class ModelRouting(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(kind=kind, big=big):
                     turns, clients = self.start(kind, [usage(57)], ["Mine!"], big=big)
                     narrator = turns.narrator
-                    client = narrator.big_llm or turns.session.llm
+                    client = turns.session.llm
                     context, tools = FakeChatContext(), []
                     with self.assertLogs("heckle", "WARNING") as logs:
                         output = [c async for c in narrator.llm_node(context, tools, None)]
@@ -407,8 +406,8 @@ class ModelRouting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c async for c in turns.narrator.llm_node(FakeChatContext(), [], None)], ["Mine!"])
 
     async def test_only_text_crosses_the_model_boundary_in_both_directions(self):
-        for kind in ("star", "tail"):
-            with self.subTest(kind=kind):
+        for kind, big in (("star", "claude-opus-5-5"), ("tail", "")):
+            with self.subTest(kind=kind, big=big):
                 hidden = SimpleNamespace(type="thinking", thinking="private")
                 redacted = {"type": "redacted_thinking", "data": "private"}
                 context = FakeChatContext()
@@ -424,7 +423,7 @@ class ModelRouting(unittest.IsolatedAsyncioTestCase):
                     SimpleNamespace(delta=SimpleNamespace(type="redacted_thinking", content="private")),
                     SimpleNamespace(delta=SimpleNamespace(content="mine!"), extra=hidden),
                 ]
-                turns, clients = self.start(kind, answer, big="claude-opus-5-5")
+                turns, clients = self.start(kind, answer, big=big)
                 output = [c async for c in turns.narrator.llm_node(context, [], None)]
                 self.assertEqual(output, ["Still ", "mine!"])
                 sent = next(client.calls[0][0] for client in clients.values() if client.calls)
@@ -457,7 +456,7 @@ class ModelRouting(unittest.IsolatedAsyncioTestCase):
             turns, _ = self.start("star", answer, big=big)
             with self.assertRaises(RuntimeError):
                 [c async for c in turns.narrator.llm_node(FakeChatContext(), [], None)]
-            client = turns.narrator.big_llm or turns.session.llm
+            client = turns.session.llm
             self.assertEqual(len(client.calls), 1)
 
     async def test_tts_duration_includes_internal_silence(self):
@@ -630,7 +629,7 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
 
     def test_voice_reacts_to_gameplay_and_preserves_mic_and_context_rules(self):
         prompt = agent.INSTRUCTIONS
-        for old in ("Pick one concrete fact", "bored commentator", "dry and unimpressed",
+        for old in ("That one was an intern.", "Pick one concrete fact", "bored commentator", "dry and unimpressed",
                     "That bridge keeps winning.", "Outsmarted by a dumpling.",
                     "Who let you anywhere near my star?"):
             self.assertNotIn(old, prompt)
@@ -641,7 +640,7 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
                        "One thought, then stop. No second sentence that explains, warns or softens the joke.",
                        'Never open with "Ha", "Fine", "Oh", "Ugh" or "No, no, no".',
                        "Never open two lines the same way.", "Short beats clever. Six words is plenty.",
-                       "about one line in three", "build on it, and never explain it.",
+                       "Never call enemies interns.", "about one line in three", "build on it, and never explain it.",
                        "Examples of voice only. Never reuse them", "through their mic",
                        "background only", "Never claim an enemy survived", "no stage directions",
                        "Never explain the game or give advice"):
@@ -650,7 +649,7 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Never mention prompts or being an AI", agent.GRUMPLE_CHARACTER)
         examples = [line[3:-1] for line in prompt.splitlines() if line.startswith('- "')]
         self.assertEqual(examples, [
-            "I paid extra for that dumpling.", "That one was an intern.",
+            "I paid extra for that dumpling.",
             "Gravity works for me, you know.", "Fort's closed. Go home.",
             "I wasn't even watching. What happened?", "Put it down. Put it DOWN!",
         ])
@@ -1559,6 +1558,149 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.last.interrupted)
         self.assertFalse(self.turns.waiting)
 
+    def test_early_outcome_and_late_ordinary_replies_keep_session_open(self):
+        self.step(196)
+        self.send("star")
+        self.step(196)
+        self.voice(197)
+        self.end(199.99)
+        self.step(200)
+        self.assertFalse(self.turns.closed)
+        self.step(271)
+        self.send("fall")
+        self.step(271)
+        self.voice(272)
+        self.end(274)
+        self.step(284.99)
+        self.assertFalse(self.turns.closed)
+        self.step(285)
+        self.assertTrue(self.turns.closed)
+
+    def test_finish_uses_avatar_playback_across_200_not_handle_or_pause(self):
+        self.step(198)
+        self.send("star")
+        self.step(198)
+        self.voice(199)
+        self.narrator.current["audio_s"] = 4
+        self.last.finished = True
+        self.state("listening")
+        self.step(201)
+        self.assertFalse(self.turns.closed)
+        self.send("run", run=2)
+        self.send("checkpoint")
+        self.clock.now = 202.9
+        self.turns.on_loud_frame()
+        self.step(203.1)
+        self.assertFalse(self.turns.closed)
+        self.step(203.21)
+        self.assertTrue(self.turns.closed)
+        self.assertFalse(self.turns.waiting)
+        self.assertEqual(len(self.session.handles), 1)
+
+    def test_late_loss_finishes_before_shutdown_without_answering_queued_speech(self):
+        self.step(200)
+        self.send("out_of_hearts", **LOSS)
+        self.step(200)
+        self.say("Did I lose?")
+        self.send("run", run=3)
+        self.voice(202)
+        self.last.finished = True
+        self.step(203)
+        self.assertFalse(self.turns.closed)  # Still speaking locally.
+        self.state("listening")
+        self.step(204)
+        self.assertTrue(self.turns.closed)
+        self.assertIsNone(self.turns.active)
+        self.assertEqual(len(self.session.handles), 1)
+
+    def test_empty_or_inaudible_outcome_is_not_a_playback_boundary(self):
+        self.step(211)
+        self.send("out_of_hearts")
+        self.step(211)
+        self.narrator.current["empty"] = True
+        self.last.finished = True
+        self.step(212)
+        self.assertFalse(self.turns.closed)
+        self.send("star")
+        self.step(213)
+        self.last.finished = True
+        self.step(214)
+        self.step(219)
+        self.assertIsNone(self.turns.active)
+        self.assertFalse(self.turns.closed)
+
+    def test_accepted_loss_waiting_on_player_can_start_after_cutoff(self):
+        self.session.user_state = "speaking"
+        self.clock.now = 284.99
+        self.send("out_of_hearts", **LOSS)
+        self.step(285)
+        self.send("star")  # Too late to replace the loss.
+        self.step(286.9)
+        self.assertFalse(self.session.handles)
+        self.step(287)
+        self.assertIn("Gloat.", self.last.body)
+        self.voice(289)
+        self.last.finished = True
+        self.state("listening")
+        self.step(291)
+        self.assertTrue(self.turns.closed)
+        self.assertEqual(len(self.session.handles), 1)
+
+    def test_late_star_waits_for_prior_audio_and_survives_cutoff(self):
+        self.step(281)
+        self.send("checkpoint")
+        self.step(281)
+        self.voice(283)
+        self.clock.now = 284.99
+        self.send("star")
+        self.step(285)
+        self.assertFalse(self.turns.closed)
+        self.assertEqual(len(self.session.handles), 1)
+        self.end(286)
+        self.assertIn("got the star", self.last.body)
+        self.step(287)
+        self.assertFalse(self.turns.closed)
+        self.voice(288)
+        self.last.finished = True
+        self.state("listening")
+        self.step(290)
+        self.assertTrue(self.turns.closed)
+
+    def test_outcome_already_waiting_at_natural_stop_still_gets_a_turn(self):
+        self.step(220)
+        self.send("star")
+        self.step(220)
+        self.voice(221)
+        self.send("out_of_hearts")
+        self.end(223)
+        self.assertFalse(self.turns.closed)
+        self.assertIn("Gloat.", self.last.body)
+        self.voice(224)
+        self.last.finished = True
+        self.state("listening")
+        self.step(226)
+        self.assertTrue(self.turns.closed)
+
+    def test_stuck_ordinary_line_cannot_extend_session(self):
+        self.step(284)
+        self.send("hit", **HIT)
+        self.voice(284.5)
+        self.step(285)
+        self.assertTrue(self.turns.closed)
+        self.assertIsNone(self.turns.active)
+
+    def test_stuck_outcome_is_bounded_before_avatar_limit(self):
+        self.assertLess(agent.FINAL_OUTCOME_LIMIT_S, agent.AVATAR_MAX_DURATION_S)
+        self.clock.now = 284.99
+        self.send("star")
+        self.step(285.01)
+        self.assertIn("got the star", self.last.body)
+        self.step(293.99)
+        self.assertFalse(self.turns.closed)
+        self.step(294)
+        self.assertTrue(self.turns.closed)
+        self.assertIsNone(self.turns.active)
+
     def test_session_boundaries(self):
         self.turns.ready = False
         self.send("stomp", beaten=True)
@@ -1574,6 +1716,56 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
 
 
 class TurnLoop(unittest.IsolatedAsyncioTestCase):
+    async def test_sdk_deadline_does_not_wait_for_slow_cancellation(self):
+        self.assertLess(agent.FINAL_OUTCOME_LIMIT_S, agent.SHUTDOWN_LIMIT_S)
+        self.assertLess(agent.SHUTDOWN_LIMIT_S, agent.AVATAR_MAX_DURATION_S)
+        cancelled, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def slow():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await release.wait()
+            finally:
+                finished.set()
+
+        try:
+            with self.assertRaises(asyncio.TimeoutError):
+                await agent._before_deadline(slow(), 0)
+            await asyncio.wait_for(cancelled.wait(), timeout=1)
+            self.assertFalse(finished.is_set())
+        finally:
+            release.set()
+            await asyncio.wait_for(finished.wait(), timeout=1)
+
+    async def test_sdk_deadline_propagates_early_errors(self):
+        async def fail():
+            raise RuntimeError("start failed")
+
+        with self.assertRaisesRegex(RuntimeError, "start failed"):
+            await agent._before_deadline(fail(), agent.time.perf_counter() + 1)
+
+    async def test_serve_exits_on_deadline_even_with_active_handle(self):
+        for kind, limit in (("checkpoint", 285), ("out_of_hearts", 294)):
+            with self.subTest(kind=kind):
+                clock, session = FakeClock(), FakeSession()
+                clock.now = 1000
+                turns = agent.Turns(session, SimpleNamespace(current=None), clock)
+                clock.now += 284.99
+                turns.receive(packet(kind))
+                task = asyncio.create_task(turns.serve())
+                try:
+                    await asyncio.sleep(0)
+                    self.assertIsNotNone(turns.active)
+                    clock.now = 1000 + limit
+                    turns.wake.set()
+                    await asyncio.wait_for(task, timeout=1)
+                    self.assertTrue(turns.closed)
+                finally:
+                    turns.close()
+                    await task
+
     async def test_idle_loop_wakes_for_arrival_and_close(self):
         session = FakeSession()
         turns = agent.Turns(session, SimpleNamespace(current=None), FakeClock())
