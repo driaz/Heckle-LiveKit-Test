@@ -69,7 +69,8 @@ He takes credit for falls, makes excuses for his minions and panics when the pla
 reaches his fort. Each line should react to what the player saw. A number belongs
 in the line only if it makes the joke work. The prompt encourages a single thought
 in about six words. Grumple should vary his opening, skip “Ha”, “Fine”, “Oh”, “Ugh”
-and “No, no, no”, and stop before he explains or softens the joke.
+and “No, no, no”, and stop before he explains or softens the joke. He should never
+call enemies interns.
 
 Each session shuffles ten running jokes. The first one belongs to the opening run,
 including an initial `run` marker for run 1. Each new run draws the next joke. Duplicate
@@ -175,16 +176,26 @@ the LiveKit handle to finish, the agent to stop speaking, the synthesized audio 
 elapse from avatar onset and at least 0.3 seconds of quiet on the avatar track. The 0.4-second
 gap for ordinary events runs from the later of the last loud frame and local speech ending.
 Outcomes skip that gap. The worker cannot recall audio already delivered to the avatar.
-There are no delivery receipts or retries.
+There are no audio delivery receipts. Only an empty model response to an outcome gets a retry.
 
 Run the offline tests with `python3 -B -m unittest`. They use fake LiveKit modules, a fake
 session and a simulated clock.
 
 ### Session length
 
-Runway caps a session at 5 minutes. No reply starts after 270 seconds; the agent then ends the
-Runway session and leaves, and the game joins a fresh room for a new session. The agent also
-leaves as soon as the player does.
+The session clock starts just before avatar startup. The game joins a fresh room when
+the worker leaves. A player disconnect still ends narration immediately.
+
+- **200 seconds** — The worker ends the session when the next audible `star` or
+  `out_of_hearts` line finishes playing. This includes a line that started before 200
+  seconds and finished afterwards. The usual playback checks above still apply.
+  A restart, an empty response or a pause inside a line cannot trigger this early exit.
+- **285 seconds** — The worker stops accepting events and ends ordinary narration,
+  even mid-run. An outcome received before the cutoff keeps its turn, including while
+  it waits for the player or an earlier line. No new player or ordinary event reply starts.
+- **294 seconds** — Narration stops even if an accepted outcome is still waiting or
+  playing. The worker starts closing the avatar and local session together and stops
+  waiting for cleanup at 294.5 seconds, before the avatar's 295-second limit.
 
 ### Reading the pacing logs
 
@@ -221,7 +232,7 @@ drop type=hit age_ms=4000 reason=audio_deadline
 `agent.py` reads `HECKLE_LLM_MODEL` and falls back to `claude-opus-5-5` when it is unset or empty.
 On LiveKit Cloud changing this agent secret restarts the agent.
 
-Switch to Haiku:
+With `HECKLE_LLM_MODEL_BIG` unset, switch to Haiku:
 
 ```bash
 lk agent update-secrets --secrets "HECKLE_LLM_MODEL=claude-haiku-5-5"
@@ -233,26 +244,24 @@ Back to Opus:
 lk agent update-secrets --secrets "HECKLE_LLM_MODEL=claude-opus-5-5"
 ```
 
-With `HECKLE_LLM_MODEL_BIG` unset or blank, all replies use `HECKLE_LLM_MODEL` with a
-60-token cap. When both are configured, the worker routes each turn as follows.
+The worker creates one model client for the entire session, including ordinary hits,
+successful stomps and tail attacks, outcomes, retries and replies to the player.
 
-| Turn | Model setting | Token cap | Word target |
-| --- | --- | ---: | ---: |
-| Ordinary hit, successful stomp or tail attack | `HECKLE_LLM_MODEL` | 60 | 8 |
-| Fall, last-heart hit, fort checkpoint or other queued gameplay batch | `HECKLE_LLM_MODEL_BIG` | 300 | 8 |
-| Star or out of hearts | `HECKLE_LLM_MODEL_BIG` | 300 | 15 |
-| Reply to the player | `HECKLE_LLM_MODEL_BIG` | 300 | 12 |
+| Configuration | Model for every line | Token cap |
+| --- | --- | ---: |
+| `HECKLE_LLM_MODEL_BIG` set | `HECKLE_LLM_MODEL_BIG` | 300 |
+| `HECKLE_LLM_MODEL_BIG` unset or blank | `HECKLE_LLM_MODEL` | 60 |
 
-Every request to the second model, including an outcome retry, asks for low effort
-through `output_config.effort` and uses adaptive thinking. Haiku always gets
-`thinking={"type":"disabled"}` in either role. The primary non-Haiku model keeps its
-existing defaults. The worker passes these options through `chat(extra_kwargs=...)`.
+Every request using `HECKLE_LLM_MODEL_BIG` asks for low effort through `output_config.effort`
+and uses adaptive thinking unless the model is Haiku. Haiku always gets
+`thinking={"type":"disabled"}`. Other fallback models keep their existing defaults.
+The worker passes these options through `chat(extra_kwargs=...)`. Word targets stay at
+eight for ordinary gameplay, 15 for outcomes and 12 for player replies.
 
-Both models share the same conversation. For each turn the worker copies only message
-roles and text into the model request. Thinking blocks, redacted thinking, signatures
-and provider metadata stay out of the history sent to either model. Only first-line
-text goes back to the session and speech synthesis. Word targets guide the model.
-The token cap is the only hard length limit.
+For each turn the worker copies only message roles and text into the model request.
+Thinking blocks, redacted thinking, signatures and provider metadata stay out of
+the history. Only first-line text goes back to the session and speech synthesis.
+Word targets guide the model. The token cap is the only hard length limit.
 
 `requirements.txt` specifies `livekit-plugins-anthropic~=1.8`, a compatible version range.
 The offline tests check the arguments sent to the plugin using a fake client. They
@@ -298,7 +307,7 @@ lk agent update-secrets --secrets "ELEVENLABS_API_KEY=<value>"
 | `ELEVENLABS_API_KEY` | passed to the ElevenLabs plugin as `api_key=` (its own default name is `ELEVEN_API_KEY`) |
 | `RUNWAYML_API_SECRET` | read by the Runway plugin directly |
 | `HECKLE_LLM_MODEL` | optional; the Claude model, default `claude-opus-5-5` |
-| `HECKLE_LLM_MODEL_BIG` | Optional Claude model for every turn except enemy chatter. Unset by default. |
+| `HECKLE_LLM_MODEL_BIG` | Optional Claude model for every reply. Takes priority over `HECKLE_LLM_MODEL`. |
 | `HECKLE_RUNWAY_AVATAR_ID` | optional; the ID of a custom Runway Character. Unset or empty uses the preset `cat-character`. When set, the prompt also tells the narrator it is Grumple, the purple creature on screen |
 
 `LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` are injected by LiveKit Cloud.
