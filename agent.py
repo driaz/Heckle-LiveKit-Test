@@ -10,13 +10,14 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 import time
 from collections import Counter
 from dataclasses import dataclass
 
 from livekit import rtc
-from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli
+from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli, llm
 from livekit.agents.voice import room_io
 from livekit.plugins import anthropic, elevenlabs, runway
 
@@ -29,7 +30,6 @@ MAX_REPLY_TOKENS = 60
 MAX_BIG_REPLY_TOKENS = 300
 PLAYER_WORDS = 12
 EVENT_WORDS = 8
-MOMENT_WORDS = 12
 OUTCOME_WORDS = 15
 # The Runway Character. Set HECKLE_RUNWAY_AVATAR_ID to a custom avatar's ID; unset or empty is the cat.
 RUNWAY_AVATAR_ID = os.environ.get("HECKLE_RUNWAY_AVATAR_ID", "").strip()
@@ -74,6 +74,32 @@ VOICE_PEAK_THRESHOLD = 1000
 # A reply's voice starts at the first loud frame that follows at least this much quiet.
 VOICE_ONSET_SILENCE_S = 0.3
 
+RUN_BITS = (
+    "His minions are threatening to strike.",
+    "The star is borrowed and due back tomorrow.",
+    "A buyer is touring the fort today.",
+    "He told his mother he's winning.",
+    "The fort's insurance lapsed this morning.",
+    "It's his birthday and nobody remembered.",
+    "He insists this is all a training exercise.",
+    "Everything wrong with the islands is the fault of Gary, his contractor.",
+    "He claims he once did this run in nine seconds.",
+    "He's on hold with customer support about the launch springs.",
+)
+
+
+def _run_bits():
+    """Deal a fresh shuffle per session and after every ten runs."""
+    previous = None
+    while True:
+        bits = list(RUN_BITS)
+        random.shuffle(bits)
+        if bits[0] == previous:
+            bits[0], bits[1] = bits[1], bits[0]
+        yield from bits
+        previous = bits[-1]
+
+
 INSTRUCTIONS = f"""You are the narrator of a 3D platformer called Heckle. You watch the player and heckle them live.
 
 This is your world. The fort is yours, the star behind it is yours, and the enemies are your minions. The player is an intruder trying to steal your star.
@@ -92,6 +118,11 @@ How to be funny:
 - Give an excuse, a lie, a threat, a complaint or a terrible theory. One idea per line.
 - Avoid the shape "X happened, and you Y". Vary it: a question, an order, a mutter, a confession.
 - Use a number only if the number is the joke.
+- One thought, then stop. No second sentence that explains, warns or softens the joke.
+- Never open with "Ha", "Fine", "Oh", "Ugh" or "No, no, no". Never open two lines the same way.
+- Short beats clever. Six words is plenty.
+- The cue "This run's bit" is your running joke, not player speech. Use it in about one line in three,
+  build on it, and never explain it. Leave earlier runs' bits behind.
 
 Examples of voice only. Never reuse them:
 - "I paid extra for that dumpling."
@@ -131,6 +162,19 @@ screen as you talk.
 LINE_BREAK = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 
+def _text_history(chat_ctx: llm.ChatContext) -> llm.ChatContext:
+    """Copy only conversational text. Drop provider blocks, signatures and metadata."""
+    history = llm.ChatContext()
+    for item in chat_ctx.items:
+        if item.type != "message":
+            continue
+        content = [item.content] if isinstance(item.content, str) else item.content
+        parts = [part for part in content if isinstance(part, str)]
+        if parts:
+            history.add_message(role=item.role, content=parts)
+    return history
+
+
 class Narrator(Agent):
     """Pass only the first line to chat history and speech synthesis."""
 
@@ -138,37 +182,21 @@ class Narrator(Agent):
         super().__init__(instructions=instructions)
         self.current: dict | None = None  # timings of the reply in progress
         self.big_llm = _model(LLM_MODEL_BIG, MAX_BIG_REPLY_TOKENS) if LLM_MODEL_BIG else None
-        self._requires_thinking = False
 
     async def _chunks(self, row, chat_ctx, tools):
         client = self.big_llm if row["big"] else self.session.llm
         haiku = "haiku" in row["model"].lower()
-        # Only negotiate adaptive thinking for a second model that explicitly
-        # rejects disabled thinking. Never replay a stream that has started.
-        while self.current is row and not row.get("cancelled"):
-            kwargs = {}
-            adaptive = row["big"] and not haiku and self._requires_thinking
-            if adaptive:
-                kwargs["extra_kwargs"] = {
-                    "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"},
-                }
-            elif haiku or row["big"]:
-                kwargs["extra_kwargs"] = {"thinking": {"type": "disabled"}}
-            started = False
-            try:
-                async with client.chat(chat_ctx=chat_ctx, tools=tools, **kwargs) as stream:
-                    async for chunk in stream:
-                        started = True
-                        yield chunk
-                return
-            except Exception as exc:
-                if started or not row["big"] or haiku or adaptive:
-                    raise
-                error = str(exc).lower()
-                if (getattr(exc, "status_code", None) != 400 or "thinking" not in error
-                        or not ("disabled" in error or "adaptive" in error)):
-                    raise
-                self._requires_thinking = True
+        kwargs = {}
+        if row["big"]:
+            kwargs["extra_kwargs"] = {
+                "thinking": {"type": "disabled" if haiku else "adaptive"},
+                "output_config": {"effort": "low"},
+            }
+        elif haiku:
+            kwargs["extra_kwargs"] = {"thinking": {"type": "disabled"}}
+        async with client.chat(chat_ctx=_text_history(chat_ctx), tools=tools, **kwargs) as stream:
+            async for chunk in stream:
+                yield chunk
 
     async def llm_node(self, chat_ctx, tools, model_settings):
         row = self.current
@@ -190,14 +218,19 @@ class Narrator(Agent):
                         tokens = count
                     if blank_line:
                         continue  # Drain for usage only. Never speak the second line.
+                    # Forward plain text only, even when a chunk also carries
+                    # provider metadata or reasoning alongside the spoken words.
                     if isinstance(chunk, str):
                         delta = chunk
-                    elif getattr(chunk, "delta", None) is not None and chunk.delta.content:
-                        delta = chunk.delta.content
                     else:
-                        if text.strip():
-                            yield chunk
-                        continue
+                        change = getattr(chunk, "delta", None)
+                        if getattr(change, "type", None) in (
+                            "thinking", "thinking_delta", "redacted_thinking", "signature_delta"
+                        ):
+                            continue
+                        delta = getattr(change, "content", None)
+                        if not isinstance(delta, str) or not delta:
+                            continue
                     boundary = LINE_BREAK.search(delta)
                     if boundary:
                         delta = delta[:boundary.start()]
@@ -206,11 +239,10 @@ class Narrator(Agent):
                     if not row["words"]:
                         blank_line = bool(boundary)
                         continue
+                    if delta:
+                        yield delta
                     if boundary:
-                        if delta:
-                            yield delta
                         return
-                    yield chunk
             finally:
                 await stream.aclose()
             if text.strip() or self.current is not row or row.get("cancelled"):
@@ -513,6 +545,8 @@ class Turns:
         self.last_stat = None
         self.transcribing = False
         self.run = None
+        self.bits = _run_bits()
+        self.bit = next(self.bits)
         self.announce_run = False
         self.last_loud = self.last_end = float("-inf")
         self.ready = self.closed = False
@@ -563,6 +597,9 @@ class Turns:
             if run is None or (self.run is not None and run <= self.run):
                 self._drop(ev, "invalid_run" if run is None else "old_run")
                 return
+            # A run 1 marker names the opening run already drawn at session start.
+            if self.run is not None or run != 1:
+                self.bit = next(self.bits)
             self.run, self.announce_run = run, True
             self.missed.clear()
             for key in RUN_EVENTS:
@@ -586,6 +623,7 @@ class Turns:
             previous = self.waiting.get(kind)
             ev["_merged"] = previous["_merged"] + 1 if previous else 1
         if kind in OUTCOMES:
+            ev["_bit"] = self.bit  # A waiting loss can outlive its run.
             ev["_line"], ev["_stat"] = _outcome(ev, self.last_stat)
             self._discard_waiting("outcome")
             self.waiting[kind] = ev
@@ -743,7 +781,8 @@ class Turns:
         announce = self.announce_run and not previous_run
         note = f"Run {self.run} has started. " if announce else ""
         facts = Counter() if previous_run else self.missed.copy()
-        context = ""
+        bit = events[0]["_bit"] if protected else self.bit
+        context = f"This run's bit: {bit}\n" + note
         if facts:
             context += _fact_line(facts) + "\n"
         if self.earlier_speech:
@@ -751,25 +790,19 @@ class Turns:
             context += f"Earlier player speech (background only, do not answer): {earlier}\n"
         speech = []
         if events:
-            limit = EVENT_WORDS
-            if protected:
-                limit = OUTCOME_WORDS
-            elif any(
-                e["t"] in ("fall", "checkpoint") or (e["t"] == "hit" and not _chatter(e))
-                for e in events
-            ):
-                limit = MOMENT_WORDS
-            prompt = "[event] " + note + context + " ".join(e["_line"] for e in events)
+            limit = OUTCOME_WORDS if protected else EVENT_WORDS
+            prompt = "[event] " + context + " ".join(e["_line"] for e in events)
             prompt += f" Use {limit} words or fewer."
         else:
             speech, self.speech = self.speech, []
-            prompt = note + context + " ".join(text for _, text in speech)
+            prompt = context + " ".join(text for _, text in speech)
         deadline = min(
             (e["_at"] + (CHATTER_AUDIO_S if _chatter(e) else MOMENT_AUDIO_S)
              for e in events if e["t"] in RUN_EVENTS),
             default=None,
         )
-        big = bool(LLM_MODEL_BIG and (protected or speech))
+        # Chatter is always a standalone enemy event. All other turns can use big.
+        big = bool(LLM_MODEL_BIG and not (events and _chatter(events[0])))
         row = {
             "kind": ",".join(e["t"] for e in events) or "speech",
             "model": LLM_MODEL_BIG if big else LLM_MODEL,

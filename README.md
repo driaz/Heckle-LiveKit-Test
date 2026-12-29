@@ -67,26 +67,47 @@ metadata, which the game's token endpoint sets. It is appended to the narrator's
 Grumple owns the fort, the star and the minions. He treats the player as an intruder.
 He takes credit for falls, makes excuses for his minions and panics when the player
 reaches his fort. Each line should react to what the player saw. A number belongs
-in the line only if it makes the joke work.
+in the line only if it makes the joke work. The prompt encourages a single thought
+in about six words. Grumple should vary his opening, skip “Ha”, “Fine”, “Oh”, “Ugh”
+and “No, no, no”, and stop before he explains or softens the joke.
+
+Each session shuffles ten running jokes. The first one belongs to the opening run,
+including an initial `run` marker for run 1. Each new run draws the next joke. Duplicate
+and stale run markers leave it alone. After all ten have appeared, the worker shuffles
+again and prevents an immediate repeat. A waiting loss keeps the joke from its own run.
+
+Every event and mic prompt includes the current joke. Grumple should build on it in
+about one line in three and never explain it. The model chooses when to use it.
+For example, a fall and the player's next question in the same run could look like this.
+
+```text
+[event] This run's bit: The star is borrowed and due back tomorrow.
+The player fell at Bridge. Use 8 words or fewer.
+```
+
+```text
+This run's bit: The star is borrowed and due back tomorrow.
+Why are you so nervous?
+```
 
 Fall messages keep the place and name the enemy responsible for a knockoff. They omit
 the cost and run total. One remaining heart takes priority over the local fall count,
 which appears only from the second fall at the same spot.
 
-These are the messages for the example packets above, each considered separately
-without a pending run announcement, background or previous outcome. A `run` marker
+The table shows what follows the bit line for each example packet, assuming
+no pending run announcement, background or previous outcome. A `run` marker
 adds `Run 2 has started.` to the next prompt and never requests its own reply.
 
-| Event | Message sent to the model |
+| Event | Message after the bit line |
 | --- | --- |
-| Fall | `[event] The player fell at <area> (2 falls at this spot). Use 12 words or fewer.` |
-| Fall after a hit | `[event] The player was knocked off by puffball at <area>. Use 12 words or fewer.` |
-| Hit | `[event] The player was hit by puffball (2 hearts left). Use 8 words or fewer.` |
-| Stomp | `[event] The player stomped on grumpy cube and beat it. Use 8 words or fewer.` |
+| Fall | `The player fell at <area> (2 falls at this spot). Use 8 words or fewer.` |
+| Fall after a hit | `The player was knocked off by puffball at <area>. Use 8 words or fewer.` |
+| Hit | `The player was hit by puffball (2 hearts left). Use 8 words or fewer.` |
+| Stomp | `The player stomped on grumpy cube and beat it. Use 8 words or fewer.` |
 | Tail attack with `beaten: false` | No message. The worker logs a `not_beaten` drop. |
-| Same tail attack with `beaten: true` | `[event] The player hit angry dumpling with their tail and beat it. Use 8 words or fewer.` |
-| Either loss | `[event] The player ran out of hearts and lost the run (12 coins). Gloat. Never reuse wording from your earlier star or loss lines. Use 15 words or fewer.` |
-| Star | `[event] The player got the star and won the run (2 hearts left). Total meltdown. You can ignore the number. Never reuse wording from your earlier star or loss lines. Use 15 words or fewer.` |
+| Same tail attack with `beaten: true` | `The player hit angry dumpling with their tail and beat it. Use 8 words or fewer.` |
+| Either loss | `The player ran out of hearts and lost the run (12 coins). Gloat. Never reuse wording from your earlier star or loss lines. Use 15 words or fewer.` |
+| Star | `The player got the star and won the run (2 hearts left). Total meltdown. You can ignore the number. Never reuse wording from your earlier star or loss lines. Use 15 words or fewer.` |
 
 ### Turn-taking
 
@@ -108,8 +129,8 @@ All age limits start when the worker receives the packet.
 - **Moments** include falls, hits leaving one heart, deaths and checkpoints. They cancel
   chatter that has yet to become audible, then wait until the player and narrator are free
   and the narrator has been quiet for 0.4 seconds. The latest event of each kind goes into
-  one prompt, with repeated deaths counted. A batch containing a fall, last-heart hit or
-  checkpoint (the fort) gets 12 words. Deaths, stalls and finishes alone keep eight.
+  one prompt, with repeated deaths counted. The whole batch gets eight words, including
+  falls, last-heart hits, checkpoints (the fort), deaths, stalls and finishes.
   A waiting fall or a hit leaving one heart takes priority over a waiting player reply.
   It can start up to five seconds after arrival. If the reply is still inaudible at eight
   seconds from arrival, the worker cancels it. Deaths and stalls expire
@@ -171,8 +192,8 @@ The worker logs one `reply` line when each started reply ends and one `drop` lin
 event. These lines contain no IDs, prompts, transcripts or generated text. For example,
 
 ```text
-reply type=fall start_age_ms=350 audible_age_ms=1830 words=6 speaking_ms=1470 model=claude-haiku-5-5
-empty type=star output_tokens=60 model=claude-haiku-5-5 attempt=1
+reply type=fall start_age_ms=350 audible_age_ms=1830 words=6 speaking_ms=1470 model=claude-opus-5-5
+empty type=star output_tokens=300 model=claude-opus-5-5 attempt=1
 drop type=stomp age_ms=0 reason=busy
 drop type=hit age_ms=4000 reason=audio_deadline
 ```
@@ -213,16 +234,25 @@ lk agent update-secrets --secrets "HECKLE_LLM_MODEL=claude-opus-5-5"
 ```
 
 With `HECKLE_LLM_MODEL_BIG` unset or blank, all replies use `HECKLE_LLM_MODEL` with a
-60-token cap. Setting it selects a second Claude model with a 300-token cap exclusively
-for `star`, `out_of_hearts` and player replies. Both clients share the same conversation,
-instructions, word targets and first-line rule. The token cap is the only hard length
-limit. The worker forwards a complete first line even when it exceeds a word target.
+60-token cap. When both are configured, the worker routes each turn as follows.
 
-Every Haiku request sets `thinking` to `{"type":"disabled"}` through `chat(extra_kwargs=...)`.
-The optional second model also starts with thinking disabled. If a non-Haiku second
-model rejects that setting with a thinking-related HTTP 400 before streaming starts,
-the worker requests adaptive thinking with low effort and remembers it for the session.
-The primary non-Haiku model keeps its existing defaults.
+| Turn | Model setting | Token cap | Word target |
+| --- | --- | ---: | ---: |
+| Ordinary hit, successful stomp or tail attack | `HECKLE_LLM_MODEL` | 60 | 8 |
+| Fall, last-heart hit, fort checkpoint or other queued gameplay batch | `HECKLE_LLM_MODEL_BIG` | 300 | 8 |
+| Star or out of hearts | `HECKLE_LLM_MODEL_BIG` | 300 | 15 |
+| Reply to the player | `HECKLE_LLM_MODEL_BIG` | 300 | 12 |
+
+Every request to the second model, including an outcome retry, asks for low effort
+through `output_config.effort` and uses adaptive thinking. Haiku always gets
+`thinking={"type":"disabled"}` in either role. The primary non-Haiku model keeps its
+existing defaults. The worker passes these options through `chat(extra_kwargs=...)`.
+
+Both models share the same conversation. For each turn the worker copies only message
+roles and text into the model request. Thinking blocks, redacted thinking, signatures
+and provider metadata stay out of the history sent to either model. Only first-line
+text goes back to the session and speech synthesis. Word targets guide the model.
+The token cap is the only hard length limit.
 
 `requirements.txt` specifies `livekit-plugins-anthropic~=1.8`, a compatible version range.
 The offline tests check the arguments sent to the plugin using a fake client. They
@@ -268,7 +298,7 @@ lk agent update-secrets --secrets "ELEVENLABS_API_KEY=<value>"
 | `ELEVENLABS_API_KEY` | passed to the ElevenLabs plugin as `api_key=` (its own default name is `ELEVEN_API_KEY`) |
 | `RUNWAYML_API_SECRET` | read by the Runway plugin directly |
 | `HECKLE_LLM_MODEL` | optional; the Claude model, default `claude-opus-5-5` |
-| `HECKLE_LLM_MODEL_BIG` | Optional Claude model for outcomes and player replies. Unset by default. |
+| `HECKLE_LLM_MODEL_BIG` | Optional Claude model for every turn except enemy chatter. Unset by default. |
 | `HECKLE_RUNWAY_AVATAR_ID` | optional; the ID of a custom Runway Character. Unset or empty uses the preset `cat-character`. When set, the prompt also tells the narrator it is Grumple, the purple creature on screen |
 
 `LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` are injected by LiveKit Cloud.
