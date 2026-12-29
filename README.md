@@ -60,32 +60,57 @@ one million. New counts and run numbers must be integers.
 The level description (each area's name and what it is) arrives once, in the player's participant
 metadata, which the game's token endpoint sets. It is appended to the narrator's instructions.
 
+### Grumple's voice and event messages
+
+Grumple owns the fort, the star and the minions. He treats the player as an intruder.
+He takes credit for falls, makes excuses for his minions and panics when the player
+reaches his fort. Each line should react to what the player saw. A number belongs
+in the line only if it makes the joke work.
+
+Fall messages keep the place and name the enemy responsible for a knockoff. They omit
+the cost and run total. One remaining heart takes priority over the local fall count,
+which appears only from the second fall at the same spot.
+
+These are the messages for the example packets above, each considered separately
+without a pending run announcement, background or previous outcome. A `run` marker
+adds `Run 2 has started.` to the next prompt and never requests its own reply.
+
+| Event | Message sent to the model |
+| --- | --- |
+| Fall | `[event] The player fell at <area> (2 falls at this spot). Use 12 words or fewer.` |
+| Fall after a hit | `[event] The player was knocked off by puffball at <area>. Use 12 words or fewer.` |
+| Hit | `[event] The player was hit by puffball (2 hearts left). Use 8 words or fewer.` |
+| Stomp | `[event] The player stomped on grumpy cube and beat it. Use 8 words or fewer.` |
+| Tail attack | `[event] The player hit angry dumpling with their tail but it survived. Use 8 words or fewer.` |
+| Either loss | `[event] The player ran out of hearts and lost the run (12 coins). Gloat. Never reuse wording from your earlier star or loss lines. Use 15 words or fewer.` |
+| Star | `[event] The player got the star and won the run (2 hearts left). Total meltdown. You can ignore the number. Never reuse wording from your earlier star or loss lines. Use 15 words or fewer.` |
+
 ### Turn-taking
 
-The narrator speaks one line at a time. Event prompts start with `[event]` and end with a
-request to pick one fact and keep to the word limit. Even a batch gets one punchline.
+The narrator speaks one line at a time. Event prompts start with `[event]` and end with
+one word target for the entire reply, even when several events share a prompt.
 All age limits start when the worker receives the packet.
 
 - **Outcomes** get a prompt of their own. Grumple gloats over `out_of_hearts` and reacts to
-  `star` with one short, outraged sentence. Both have a 12-word limit. An outcome clears
+  `star` with a meltdown. Both have a 15-word target. An outcome clears
   waiting game events and cancels a reply still in preparation. An audible line finishes first.
   Outcomes skip the 0.4-second gap and wait at most two seconds for a talking player.
-  Each outcome gives Grumple one result statistic and asks for fresh wording. The run number
-  sets the initial choice. Audible outcomes advance the cycle through time, remaining hearts
+  Each outcome asks for fresh wording. Grumple can ignore the rotating star statistic.
+  The run number sets the initial choice. Audible outcomes advance the cycle through time, remaining hearts
   (wins only), coins and enemies beaten, skipping missing or invalid values. With no usable
   statistic, the prompt gives only the result.
 - **Moments** include falls, hits leaving one heart, deaths and checkpoints. They cancel
   chatter that has yet to become audible, then wait until the player and narrator are free
   and the narrator has been quiet for 0.4 seconds. The latest event of each kind goes into
-  one prompt, with repeated deaths counted. The limit is eight words for the whole reply,
-  including any legacy stall or finish.
+  one prompt, with repeated deaths counted. A batch containing a fall, last-heart hit or
+  checkpoint (the fort) gets 12 words. Deaths, stalls and finishes alone keep eight.
   A waiting fall or a hit leaving one heart takes priority over a waiting player reply.
   It can start up to five seconds after arrival. If the reply is still inaudible at eight
   seconds from arrival, the worker cancels it. Deaths and stalls expire
   after 15 seconds in the inbox. Checkpoints and finishes have no age limit. A newer queued
   event replaces a waiting stall.
 - **Chatter** includes other hits, stomps and tail attacks. It starts only on arrival while
-  idle, with nobody talking, nothing waiting and ten seconds since the last line ended. The first
+  idle, with nobody talking, nothing waiting and five seconds since the last line ended. The first
   line can start immediately. Grumple gets a limit of eight words. The worker cancels chatter
   still inaudible at four seconds.
 
@@ -97,7 +122,7 @@ including combinations of `yeah`, `yes`, `uh`, `um`, `ah`, `oh`, `ok`, `okay`, `
 reply. Other speech of three or more words, even in a partial transcript, can take over
 an ordinary event reply before audio starts. Outcomes survive speech and restarts.
 
-Grumple answers the player in one sentence of at most ten words. Each final transcript
+The prompt asks Grumple to answer the player in one sentence of at most 12 words. Each final transcript
 keeps its own arrival time, even if an outcome interrupts the answer. Speech over five
 seconds old becomes background for the next reply. It never starts an answer, even if
 the player says something new. The worker stops all replies at the first line break
@@ -149,7 +174,7 @@ drop type=hit age_ms=4000 reason=audio_deadline
   and the second at the first loud avatar frame. In a batch, comma-separated ages match the
   event types in order. For `speech`, ages start at the first fresh final transcript in the
   reply. An expired transcript produces a `drop type=speech` record with reason `stale`.
-- `words` counts words after clipping. `speaking_ms` spans the first to last loud avatar frame,
+- `words` counts words sent to speech synthesis. `speaking_ms` spans the first to last loud avatar frame,
   including pauses between words and excluding trailing quiet. If no onset was detected,
   both audio measurements are `na`.
 - A canceled generation produces one reply record and a drop for each affected event.
@@ -176,9 +201,9 @@ lk agent update-secrets --secrets "HECKLE_LLM_MODEL=claude-opus-5-5"
 ```
 
 The session uses one model client and one chat history. Haiku and Opus both have a cap of
-60 output tokens for every reply. Event word limits are prompt instructions. For player
-replies the worker also cuts the text stream at the first sentence or ten words, whichever
-comes first. Reply logs count only words passed through to speech synthesis.
+60 output tokens for every reply. This is the only hard length limit. Word and sentence
+targets guide the model. The worker forwards the entire first line to speech synthesis,
+even when it exceeds a target.
 
 ## Deploy
 
