@@ -48,7 +48,9 @@ one million. New counts and run numbers must be integers.
   saved the player. `hearts` is the remaining total, `n` counts falls this run and `here`
   counts falls at this spot this run.
 - The player's two attacks are `stomp` and `tail`. Both use `on` for the target and boolean
-  `beaten` for whether the player defeated it. Enemy names in `by` and `on` are tiny
+  `beaten` for whether the player defeated it. Only `beaten: true` qualifies for chatter
+  or background facts. False, missing or invalid values never start the chatter gap.
+  Enemy names in `by` and `on` are tiny
   troublemaker, angry dumpling, grumpy cube and puffball. Other names become “an enemy”.
 - Send `out_of_hearts` in place of the fatal hit or fall. Include `by` only for a `hit`
   and `at` only for a `fall`. A star wins the run. For both outcomes, `secs`, `coins` and the
@@ -81,7 +83,8 @@ adds `Run 2 has started.` to the next prompt and never requests its own reply.
 | Fall after a hit | `[event] The player was knocked off by puffball at <area>. Use 12 words or fewer.` |
 | Hit | `[event] The player was hit by puffball (2 hearts left). Use 8 words or fewer.` |
 | Stomp | `[event] The player stomped on grumpy cube and beat it. Use 8 words or fewer.` |
-| Tail attack | `[event] The player hit angry dumpling with their tail but it survived. Use 8 words or fewer.` |
+| Tail attack with `beaten: false` | No message. The worker logs a `not_beaten` drop. |
+| Same tail attack with `beaten: true` | `[event] The player hit angry dumpling with their tail and beat it. Use 8 words or fewer.` |
 | Either loss | `[event] The player ran out of hearts and lost the run (12 coins). Gloat. Never reuse wording from your earlier star or loss lines. Use 15 words or fewer.` |
 | Star | `[event] The player got the star and won the run (2 hearts left). Total meltdown. You can ignore the number. Never reuse wording from your earlier star or loss lines. Use 15 words or fewer.` |
 
@@ -98,7 +101,10 @@ All age limits start when the worker receives the packet.
   Each outcome asks for fresh wording. Grumple can ignore the rotating star statistic.
   The run number sets the initial choice. Audible outcomes advance the cycle through time, remaining hearts
   (wins only), coins and enemies beaten, skipping missing or invalid values. With no usable
-  statistic, the prompt gives only the result.
+  statistic, the prompt gives only the result. If the model returns no speakable first
+  line, the worker asks once more immediately within the same turn. It keeps the same
+  model, prompt and history. A second empty response ends the turn. Other event types
+  and player replies get no empty-response retry.
 - **Moments** include falls, hits leaving one heart, deaths and checkpoints. They cancel
   chatter that has yet to become audible, then wait until the player and narrator are free
   and the narrator has been quiet for 0.4 seconds. The latest event of each kind goes into
@@ -109,7 +115,7 @@ All age limits start when the worker receives the packet.
   seconds from arrival, the worker cancels it. Deaths and stalls expire
   after 15 seconds in the inbox. Checkpoints and finishes have no age limit. A newer queued
   event replaces a waiting stall.
-- **Chatter** includes other hits, stomps and tail attacks. It starts only on arrival while
+- **Chatter** includes other hits and successful stomps and tail attacks. It starts only on arrival while
   idle, with nobody talking, nothing waiting and five seconds since the last line ended. The first
   line can start immediately. Grumple gets a limit of eight words. The worker cancels chatter
   still inaudible at four seconds.
@@ -130,7 +136,7 @@ before sending any second line to speech synthesis.
 
 ### Context for the next line
 
-Valid events that got no line contribute one short background line to the next event or
+Eligible events that got no line contribute one short background line to the next event or
 player reply. Grumple might see `Since your last line: beat 2 angry dumplings, fell once.`
 Counts include skipped chatter, replaced or expired events and replies canceled
 before audio. The worker groups long lists by action. The prompt tells Grumple to respect
@@ -165,7 +171,8 @@ The worker logs one `reply` line when each started reply ends and one `drop` lin
 event. These lines contain no IDs, prompts, transcripts or generated text. For example,
 
 ```text
-reply type=fall start_age_ms=350 audible_age_ms=1830 words=6 speaking_ms=1470
+reply type=fall start_age_ms=350 audible_age_ms=1830 words=6 speaking_ms=1470 model=claude-haiku-5-5
+empty type=star output_tokens=60 model=claude-haiku-5-5 attempt=1
 drop type=stomp age_ms=0 reason=busy
 drop type=hit age_ms=4000 reason=audio_deadline
 ```
@@ -177,6 +184,11 @@ drop type=hit age_ms=4000 reason=audio_deadline
 - `words` counts words sent to speech synthesis. `speaking_ms` spans the first to last loud avatar frame,
   including pauses between words and excluding trailing quiet. If no onset was detected,
   both audio measurements are `na`.
+- `model` identifies the selected model. Each empty attempt also produces an `empty` warning.
+  `output_tokens` comes from the stream's completion usage, or is `na` when usage is missing.
+  A retry shares the original reply record. A final empty result releases the finished
+  handle without waiting for avatar audio. A generated line with no audible onset still
+  follows the usual audio timeout and never triggers a second generation.
 - A canceled generation produces one reply record and a drop for each affected event.
   Count audible replies by filtering out `audible_age_ms=na`. A drop records age at discard
   and a reason such as `chatter_gap`, `replaced`, `stale`, `moment`, `outcome` or `player_speech`.
@@ -200,10 +212,21 @@ Back to Opus:
 lk agent update-secrets --secrets "HECKLE_LLM_MODEL=claude-opus-5-5"
 ```
 
-The session uses one model client and one chat history. Haiku and Opus both have a cap of
-60 output tokens for every reply. This is the only hard length limit. Word and sentence
-targets guide the model. The worker forwards the entire first line to speech synthesis,
-even when it exceeds a target.
+With `HECKLE_LLM_MODEL_BIG` unset or blank, all replies use `HECKLE_LLM_MODEL` with a
+60-token cap. Setting it selects a second Claude model with a 300-token cap exclusively
+for `star`, `out_of_hearts` and player replies. Both clients share the same conversation,
+instructions, word targets and first-line rule. The token cap is the only hard length
+limit. The worker forwards a complete first line even when it exceeds a word target.
+
+Every Haiku request sets `thinking` to `{"type":"disabled"}` through `chat(extra_kwargs=...)`.
+The optional second model also starts with thinking disabled. If a non-Haiku second
+model rejects that setting with a thinking-related HTTP 400 before streaming starts,
+the worker requests adaptive thinking with low effort and remembers it for the session.
+The primary non-Haiku model keeps its existing defaults.
+
+`requirements.txt` specifies `livekit-plugins-anthropic~=1.8`, a compatible version range.
+The offline tests check the arguments sent to the plugin using a fake client. They
+cannot verify the exact version installed in a deployment or the provider's response.
 
 ## Deploy
 
@@ -245,6 +268,7 @@ lk agent update-secrets --secrets "ELEVENLABS_API_KEY=<value>"
 | `ELEVENLABS_API_KEY` | passed to the ElevenLabs plugin as `api_key=` (its own default name is `ELEVEN_API_KEY`) |
 | `RUNWAYML_API_SECRET` | read by the Runway plugin directly |
 | `HECKLE_LLM_MODEL` | optional; the Claude model, default `claude-opus-5-5` |
+| `HECKLE_LLM_MODEL_BIG` | Optional Claude model for outcomes and player replies. Unset by default. |
 | `HECKLE_RUNWAY_AVATAR_ID` | optional; the ID of a custom Runway Character. Unset or empty uses the preset `cat-character`. When set, the prompt also tells the narrator it is Grumple, the purple creature on screen |
 
 `LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` are injected by LiveKit Cloud.
