@@ -24,7 +24,9 @@ logger = logging.getLogger("heckle")
 
 # The narrator LLM. Set HECKLE_LLM_MODEL to switch, e.g. claude-haiku-5-5.
 LLM_MODEL = os.environ.get("HECKLE_LLM_MODEL") or "claude-opus-5-5"
+LLM_MODEL_BIG = os.environ.get("HECKLE_LLM_MODEL_BIG", "").strip()
 MAX_REPLY_TOKENS = 60
+MAX_BIG_REPLY_TOKENS = 300
 PLAYER_WORDS = 12
 EVENT_WORDS = 8
 MOMENT_WORDS = 12
@@ -135,34 +137,87 @@ class Narrator(Agent):
     def __init__(self, instructions: str) -> None:
         super().__init__(instructions=instructions)
         self.current: dict | None = None  # timings of the reply in progress
+        self.big_llm = _model(LLM_MODEL_BIG, MAX_BIG_REPLY_TOKENS) if LLM_MODEL_BIG else None
+        self._requires_thinking = False
+
+    async def _chunks(self, row, chat_ctx, tools):
+        client = self.big_llm if row["big"] else self.session.llm
+        haiku = "haiku" in row["model"].lower()
+        # Only negotiate adaptive thinking for a second model that explicitly
+        # rejects disabled thinking. Never replay a stream that has started.
+        while self.current is row and not row.get("cancelled"):
+            kwargs = {}
+            adaptive = row["big"] and not haiku and self._requires_thinking
+            if adaptive:
+                kwargs["extra_kwargs"] = {
+                    "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"},
+                }
+            elif haiku or row["big"]:
+                kwargs["extra_kwargs"] = {"thinking": {"type": "disabled"}}
+            started = False
+            try:
+                async with client.chat(chat_ctx=chat_ctx, tools=tools, **kwargs) as stream:
+                    async for chunk in stream:
+                        started = True
+                        yield chunk
+                return
+            except Exception as exc:
+                if started or not row["big"] or haiku or adaptive:
+                    raise
+                error = str(exc).lower()
+                if (getattr(exc, "status_code", None) != 400 or "thinking" not in error
+                        or not ("disabled" in error or "adaptive" in error)):
+                    raise
+                self._requires_thinking = True
 
     async def llm_node(self, chat_ctx, tools, model_settings):
-        row, text = self.current, ""
-        stream = Agent.default.llm_node(self, chat_ctx, tools, model_settings)
-        try:
-            async for chunk in stream:
-                if isinstance(chunk, str):
-                    delta = chunk
-                elif chunk.delta is not None and chunk.delta.content:
-                    delta = chunk.delta.content
-                else:
-                    yield chunk
-                    continue
-                boundary = LINE_BREAK.search(delta)
-                if boundary:
-                    delta = delta[:boundary.start()]
-                text += delta
-                if row is not None:
+        row = self.current
+        if row is None:
+            return
+        # Retry inside the same handle, with the same input and history. Nothing
+        # from an empty attempt should reach speech or create another player turn.
+        attempts = 2 if row["kind"] in OUTCOMES else 1
+        for attempt in range(attempts):
+            if self.current is not row or row.get("cancelled"):
+                return
+            text, tokens, blank_line = "", "na", False
+            stream = self._chunks(row, chat_ctx, tools)
+            try:
+                async for chunk in stream:
+                    usage = getattr(chunk, "usage", None)
+                    count = getattr(usage, "completion_tokens", None)
+                    if count is not None:
+                        tokens = count
+                    if blank_line:
+                        continue  # Drain for usage only. Never speak the second line.
+                    if isinstance(chunk, str):
+                        delta = chunk
+                    elif getattr(chunk, "delta", None) is not None and chunk.delta.content:
+                        delta = chunk.delta.content
+                    else:
+                        if text.strip():
+                            yield chunk
+                        continue
+                    boundary = LINE_BREAK.search(delta)
+                    if boundary:
+                        delta = delta[:boundary.start()]
+                    text += delta
                     row["words"] = len(text.split())
-                if boundary:
-                    # Never forward the original delta containing a second line.
-                    if delta:
-                        yield delta
-                    return
-                yield chunk
-        finally:
-            if hasattr(stream, "aclose"):
+                    if not row["words"]:
+                        blank_line = bool(boundary)
+                        continue
+                    if boundary:
+                        if delta:
+                            yield delta
+                        return
+                    yield chunk
+            finally:
                 await stream.aclose()
+            if text.strip() or self.current is not row or row.get("cancelled"):
+                return
+            logger.warning("empty type=%s output_tokens=%s model=%s attempt=%d",
+                           row["kind"], tokens, row["model"], attempt + 1)
+        row["empty"] = True
 
     async def tts_node(self, text, model_settings):
         # The reply this audio belongs to. `current` can move on to a newer reply while this one
@@ -363,12 +418,7 @@ def _missed_fact(ev: dict) -> tuple[str, str]:
     """Aggregate only known actions and allowlisted names, never the raw packet."""
     kind = ev["t"]
     if kind in ATTACKS:
-        enemy = _enemy(ev.get("on"))
-        if ev.get("beaten") is True:
-            return "beat", enemy
-        if ev.get("beaten") is False:
-            return "survived", enemy
-        return "attacked", enemy
+        return "beat", _enemy(ev.get("on"))
     if kind == "hit":
         return "hit by", _enemy(ev.get("by"))
     return {
@@ -387,10 +437,6 @@ def _fact_line(counts: Counter) -> str:
                     "an enemy" if n == 1 else f"{n} enemies"
                 )
                 yield f"beat {target}"
-            elif verb == "survived" and enemy == "an enemy" and n > 1:
-                yield f"enemies survived {n} attacks"
-            elif verb == "survived":
-                yield f"{enemy} survived {times}"
             elif verb == "hit by" and enemy == "an enemy" and n > 1:
                 yield f"took {n} hits"
             else:
@@ -417,7 +463,10 @@ class Reply:
     facts: Counter
     earlier_speech_count: int
     done_at: float | None = None
-    cancelled: bool = False
+
+    @property
+    def cancelled(self) -> bool:
+        return self.row.get("cancelled", False)
 
     @property
     def outcome(self) -> bool:
@@ -429,7 +478,6 @@ class Reply:
 
     def log(self, last_loud: float) -> None:
         # Parallel lists keep the age of each event in a batch without logging facts.
-        kinds = ",".join(e["t"] for e in self.events) or "speech"
         arrivals = [e["_at"] for e in self.events] or [self.speech[0][0]]
 
         def ages(at):
@@ -440,8 +488,9 @@ class Reply:
             audible = ages(self.row["voice"])
             speaking = f'{(last_loud - self.row["voice"]) * 1000:.0f}'
         logger.info(
-            "reply type=%s start_age_ms=%s audible_age_ms=%s words=%d speaking_ms=%s",
-            kinds, ages(self.row["fired"]), audible, self.row.get("words", 0), speaking,
+            "reply type=%s start_age_ms=%s audible_age_ms=%s words=%d speaking_ms=%s model=%s",
+            self.row["kind"], ages(self.row["fired"]), audible, self.row.get("words", 0),
+            speaking, self.row["model"],
         )
 
 
@@ -528,6 +577,10 @@ class Turns:
         if kind in RUN_EVENTS and run is not None and self.run is not None and run < self.run:
             self._drop(ev, "old_run")
             return
+        # Only confirmed wins enter chatter or acquire a _line for missed facts.
+        if kind in ATTACKS and ev.get("beaten") is not True:
+            self._drop(ev, "not_beaten")
+            return
         ev["_run"] = run if run is not None else (self.run if self.run is not None else -1)
         if kind == "death":
             previous = self.waiting.get(kind)
@@ -588,7 +641,7 @@ class Turns:
                 return
             if reply.speech:
                 self.speech = reply.speech + self.speech
-        reply.cancelled = True
+        reply.row["cancelled"] = True
         for ev in reply.events:
             self._drop(ev, reason)
         # Once LiveKit finishes a handle we cannot retract audio already sent to the avatar.
@@ -716,7 +769,12 @@ class Turns:
              for e in events if e["t"] in RUN_EVENTS),
             default=None,
         )
-        row = {"to": "speech" if speech else "event", "fired": now}
+        big = bool(LLM_MODEL_BIG and (protected or speech))
+        row = {
+            "kind": ",".join(e["t"] for e in events) or "speech",
+            "model": LLM_MODEL_BIG if big else LLM_MODEL,
+            "big": big, "fired": now,
+        }
         self.narrator.current = row
         try:
             handle = self.session.generate_reply(user_input=prompt, allow_interruptions=False)
@@ -757,6 +815,8 @@ class Turns:
                 self._release()
         elif reply.cancelled or reply.handle.interrupted:
             self._release("interrupted")
+        elif reply.row.get("empty"):
+            self._release("empty")
         elif now - reply.done_at >= AVATAR_ONSET_TIMEOUT_S:
             self._release("no_audio")
 
@@ -815,9 +875,9 @@ class Turns:
                 pass
 
 
-def _model(max_tokens: int):
+def _model(name: str, max_tokens: int):
     return anthropic.LLM(
-        model=LLM_MODEL,
+        model=name,
         api_key=os.environ["HECKLE_ANTHROPIC_API_KEY"],
         max_tokens=max_tokens,
     )
@@ -825,7 +885,7 @@ def _model(max_tokens: int):
 
 def new_agent_session() -> AgentSession:
     return AgentSession(
-        llm=_model(MAX_REPLY_TOKENS),
+        llm=_model(LLM_MODEL, MAX_REPLY_TOKENS),
         stt=elevenlabs.STT(
             model="scribe_v2_realtime",
             language_code="en",
@@ -941,6 +1001,8 @@ async def entrypoint(ctx: JobContext) -> None:
         turns.close()
         logger.info("ending after %d event replies", turns.replies)
         await session.aclose()
+        if narrator.big_llm is not None:
+            await narrator.big_llm.aclose()
         await avatar.aclose()  # ends the Runway session
         for task in watchers:
             task.cancel()
